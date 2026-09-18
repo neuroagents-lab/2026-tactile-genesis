@@ -57,6 +57,7 @@ from eden.envs.base import RLEnvBase
 from eden.options import EventManagerOptions
 
 from registry import get_argparser, get_task_config_from_args, load_config_section
+from utils import strip_config_section
 
 
 def parse_numeric_sequence(value, expected_len, *, name, cast_type=float):
@@ -135,6 +136,18 @@ def check_surface_distance(
     for is_close in close_by_sensor_name.values():
         close_count += is_close.int()
     return close_count >= required_num_surface_distance_fingers, close_count
+
+
+def check_required_sensors(num_envs, surface_distance_sensors, surface_distance_threshold, patterns):
+    """Every sensor matching one of ``patterns`` must itself read below threshold."""
+    ok = torch.ones(num_envs, dtype=torch.bool, device=gs.device)
+    for pattern in patterns:
+        names = fnmatch.filter(surface_distance_sensors, pattern)
+        if not names:
+            raise RuntimeError(f"No surface-distance sensor matches {pattern!r}: {sorted(surface_distance_sensors)}")
+        for name in names:
+            ok &= _sensor_min_distance_per_env(surface_distance_sensors[name], num_envs) <= surface_distance_threshold
+    return ok
 
 
 def build_link_index_tensor(link_names, hand, device):
@@ -266,12 +279,43 @@ def main():
         help="Condition 1 surface-distance threshold in meters",
     )
     parser.add_argument(
+        "--max_sampling_iters",
+        type=int,
+        default=0,
+        help="Stop after this many sampling rounds and save what was collected (0 = until every variant is full).",
+    )
+    parser.add_argument(
+        "--required_surface_distance_sensors",
+        type=str,
+        default="",
+        help="Comma-separated fnmatch patterns of surface-distance sensors that must each be within threshold, e.g. '*thumb*'.",
+    )
+    parser.add_argument(
         "--max_penetration",
         type=float,
         default=0.0,
         help="Maximum allowed hand-object penetration depth in meters (0.0 enforces no penetration)",
     )
     parser.add_argument("--max_displacement", type=float, default=0.01, help="Max object displacement")
+    parser.add_argument(
+        "--stall_iters",
+        type=int,
+        default=60,
+        help="Stop after this many iterations with no new grasp on any variant, provided every "
+        "variant has at least --min_grasps. Prevents one unholdable shape blocking the run.",
+    )
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help="Seed the run from an existing --output_file and keep collecting. Sampling can be cut "
+        "short by a simulator error, so re-running with --append accumulates across attempts.",
+    )
+    parser.add_argument(
+        "--min_grasps",
+        type=int,
+        default=-1,
+        help="Per-variant floor accepted when sampling stalls (default: a quarter of --num_grasps).",
+    )
     parser.add_argument(
         "--obj_pos_shift",
         type=str,
@@ -325,12 +369,17 @@ def main():
         log_root_path="logs/temp",
     )
 
-    # Load task config
-    config = get_task_config_from_args(args, upload_logs=False)
+    # Load task config. `args.config` doubles as a task-options override file, and
+    # `grasp_generation` is not a field on any task config, so it has to come out
+    # before the override is applied -- options validation rejects unknown keys.
+    with strip_config_section(args.config, "grasp_generation") as task_override_path:
+        args.config = task_override_path
+        config = get_task_config_from_args(args, upload_logs=False)
     num_grasps = args.num_grasps
     perturb_range = args.perturb_range
     stability_steps = args.stability_steps
     surface_distance_threshold = args.surface_distance_threshold
+    required_sensor_patterns = [p.strip() for p in str(args.required_surface_distance_sensors).split(",") if p.strip()]
     max_penetration = args.max_penetration
     max_displacement = args.max_displacement
     output_file = args.output_file
@@ -428,6 +477,21 @@ def main():
         total_tested_per_geom = {geom_idx: 0 for geom_idx in unique_geom_indices}
     else:
         successful_grasps = []
+
+    if args.append and output_file and Path(output_file).exists():
+        prior = torch.load(output_file, weights_only=False, map_location="cpu")
+        keys = ("joint_pos", "robot_pos", "robot_quat", "obj_pos", "obj_quat")
+        n_prior = len(prior["joint_pos"])
+        for i in range(n_prior):
+            entry = {k: prior[k][i] for k in keys if k in prior}
+            if is_heterogeneous:
+                geom = int(prior["geom_idx"][i])
+                entry["geom_idx"] = torch.tensor(geom)
+                if geom in successful_grasps_per_geom:
+                    successful_grasps_per_geom[geom].append(entry)
+            else:
+                successful_grasps.append(entry)
+        print(f"Appending to {n_prior} grasps already in {output_file}")
     total_tested = 0
     num_iters = 0
 
@@ -465,7 +529,38 @@ def main():
         else:
             return len(successful_grasps) >= num_grasps
 
-    while not has_enough_grasps():
+    def total_collected():
+        if is_heterogeneous:
+            return sum(len(g) for g in successful_grasps_per_geom.values())
+        return len(successful_grasps)
+
+    # A quota every variant must meet is a quota the hardest variant decides. Some shapes
+    # are far harder to hold than others and a few may never fill, which otherwise spins
+    # here forever. Stop once no variant has gained a grasp for `stall_iters` rounds and
+    # every variant has at least `min_grasps`, and say which ones came up short.
+    stall_iters = args.stall_iters
+    min_grasps = args.min_grasps if args.min_grasps >= 0 else max(1, num_grasps // 4)
+    last_total = 0
+    iters_since_gain = 0
+
+    def should_stop():
+        if has_enough_grasps():
+            return True
+        if args.max_sampling_iters and num_iters >= args.max_sampling_iters:
+            return True
+        if iters_since_gain < stall_iters:
+            return False
+        if is_heterogeneous:
+            return all(len(g) >= min_grasps for g in successful_grasps_per_geom.values())
+        return len(successful_grasps) >= min_grasps
+
+    # Genesis can diverge into NaN constraint forces on a deeply interpenetrating sample,
+    # which is rare but fatal: it happens inside `scene.step()` and would otherwise throw
+    # away every grasp collected so far, since the file is only written after the loop.
+    # Stop sampling and keep what we have instead.
+    aborted_on_sim_error = False
+
+    while not should_stop():
         num_iters += 1
 
         env.reset()
@@ -499,7 +594,13 @@ def main():
             obj.set_pos(obj_pos)
             obj.set_quat(obj_quat, relative=False)
 
-        env.scene.step()
+        try:
+            env.scene.step()
+        except gs.GenesisException as exc:
+            print(f"\n[sim error] {exc}")
+            print(f"[sim error] Keeping the {total_collected()} grasps collected so far.")
+            aborted_on_sim_error = True
+            break
 
         # Check condition 1: enough configured surface-distance sensors read below threshold.
         surface_distance_ok, surface_distance_count = check_surface_distance(
@@ -508,6 +609,10 @@ def main():
             surface_distance_threshold,
             required_num_surface_distance_fingers,
         )
+        if required_sensor_patterns:
+            surface_distance_ok &= check_required_sensors(
+                n_envs, surface_distance_sensors, surface_distance_threshold, required_sensor_patterns
+            )
 
         # Check condition 2: No penetration between hand-object or finger-finger pairs.
         obj_penetration_ok, max_obj_penetration_per_env, penetration_available = check_penetration(
@@ -544,9 +649,15 @@ def main():
             stability_ok = torch.ones(n_envs, device=device, dtype=torch.bool)
         else:
             initial_obj_pos = obj.get_pos().clone()
-            for _ in range(stability_steps):
-                hand.control_dofs_pos(perturbed_dofs, hand.dofs_idx_local)
-                env.scene.step()
+            try:
+                for _ in range(stability_steps):
+                    hand.control_dofs_pos(perturbed_dofs, hand.dofs_idx_local)
+                    env.scene.step()
+            except gs.GenesisException as exc:
+                print(f"\n[sim error] {exc}")
+                print(f"[sim error] Keeping the {total_collected()} grasps collected so far.")
+                aborted_on_sim_error = True
+                break
             stability_ok = check_object_stable(obj, initial_obj_pos, max_displacement)
 
         # Extract successful grasps
@@ -581,6 +692,10 @@ def main():
                 # Count how many envs have this geom
                 num_envs_with_geom = (env_to_geom_idx == geom_idx).sum().item()
                 total_tested_per_geom[geom_idx] += num_envs_with_geom
+
+        collected_now = total_collected()
+        iters_since_gain = 0 if collected_now > last_total else iters_since_gain + 1
+        last_total = collected_now
 
         total_tested += n_envs
         num_successful = len(valid_indices)
@@ -624,6 +739,19 @@ def main():
     # Save results
     # Flatten per-geom grasps into single list for heterogeneous objects
     if is_heterogeneous:
+        # Never let a short quota pass silently: a variant with a handful of grasps gives
+        # every episode on it the same few starts, which reads as the policy overfitting
+        # to that shape rather than as a thin cache.
+        if aborted_on_sim_error:
+            print("\nSampling stopped early on a simulator error; the cache below is what survived.")
+        shortfalls = {g: len(successful_grasps_per_geom[g]) for g in unique_geom_indices}
+        short = {g: n for g, n in shortfalls.items() if n < num_grasps}
+        if short:
+            print(f"\nStopped {num_grasps} short on {len(short)} of {len(shortfalls)} variants:")
+            for geom_idx, n in sorted(short.items()):
+                print(f"  geom {geom_idx}: {n}/{num_grasps}")
+            print("These variants are harder to hold; consider dropping them or easing acceptance.")
+
         successful_grasps = []
         for geom_idx in unique_geom_indices:
             successful_grasps.extend(successful_grasps_per_geom[geom_idx][:num_grasps])

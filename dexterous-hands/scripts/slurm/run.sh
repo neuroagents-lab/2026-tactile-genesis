@@ -1,48 +1,39 @@
 #!/bin/bash
+# Generic SLURM wrapper. `scripts/expand_distill_config.py --submit` launches one of these
+# per sweep cell; it also works standalone for a single run:
+#
+#   sbatch scripts/slurm/run.sh train --task=in_hand_repose --robot=wuji ...
+#
+# Adjust the SBATCH preamble for your cluster.
 
-#SBATCH --output=logs/%j-%x.out
-#SBATCH --job-name=dex_run
-#SBATCH --cpus-per-task=1
+#SBATCH --output=logs/slurm/%j-%x.out
+#SBATCH --job-name=tactile_genesis
+#SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:1
-#SBATCH --partition=general
-#SBATCH --time=2-0:00:00
-#SBATCH --mem=10G
-#SBATCH --mail-type=END
-
-if [ $# -lt 1 ]; then
-    echo "Usage: sbatch run.sh <mode> <args...>"
-    echo "  mode: train, play, or path to script"
-    exit 1
-fi
+#SBATCH --time=1-0:00:00
+#SBATCH --mem=32G
 
 set -e
 
+if [ $# -lt 1 ]; then
+    echo "Usage: sbatch scripts/slurm/run.sh <train|play|path/to/script.py> <args...>" >&2
+    exit 1
+fi
+
 echo "Running on node: $(hostname)"
-echo "Args: $@"
+echo "Args: $*"
 
-# Export environment variables from .env file
-set -a  # automatically export all variables
-source .env
-set +a
-
+if [ -f .env ]; then
+    set -a
+    source .env
+    set +a
+fi
 
 MODE=$1
-shift  # Remove first argument, rest are passed to Python script
+shift
 
 case $MODE in
-    train)
-        python main.py --mode=train --opt_storage=${DB_URL} "$@"
-        ;;
-    play)
-        python main.py --mode=play "$@"
-        ;;
-    optimize | opt)
-        python main.py --mode=optimize --opt_storage=${DB_URL} "$@"
-        ;;
-    rollout)
-        python main.py --mode=rollout-benchmark --opt_storage=${DB_URL} "$@"
-        ;;
-    *)
-        python $MODE "$@"
-        ;;
+    train) python main.py --mode=train "$@" ;;
+    play)  python main.py --mode=play "$@" ;;
+    *)     python "$MODE" "$@" ;;
 esac

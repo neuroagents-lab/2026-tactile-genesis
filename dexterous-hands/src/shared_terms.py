@@ -24,6 +24,7 @@ from eden.managers import (
     ObservationTerm,
     RewardTerm,
 )
+from eden.managers.modifiers.base import ACTION_MODIFIER_REGISTRY, ActionModifier
 from eden.managers.modifiers.actions.actuators import (
     Compose,
     ConstantTorqueKick,
@@ -32,6 +33,8 @@ from eden.managers.modifiers.actions.actuators import (
     MotorStrength,
     TorqueOffset,
 )
+from eden.managers.terms.actions.task_space_actions import DifferentialIKController
+from eden.managers.terms.utils import soft_dof_pos_violation
 from eden.options import (
     ActionTermOptions,
     CommandTermOptions,
@@ -39,14 +42,12 @@ from eden.options import (
     MetricTermOptions,
     ObservationTermOptions,
 )
-from eden.utils.geom import quat_to_rot6d
-from eden.utils.isaac_math import axis_angle_from_quat, quat_conjugate, quat_error_magnitude, quat_mul
+from eden.utils.geom import axis_angle_from_quat, inv_quat, quat_error_magnitude, quat_mul, quat_to_rot6d
 from eden.utils.misc import sanitize_envs_idx
 from eden.utils.sample import sample_uniform
 from eden.utils.string import resolve_matching_names
 
 from tactile_sensors import (
-    TACTILE_SENSORS,
     TemporalReductionMode,
     postprocess_generic,
     spec_for_sensor_name,
@@ -64,14 +65,6 @@ if TYPE_CHECKING:
 SIM_DT = 1.0 / 200.0
 DECIMATION = 5
 PI = 3.14159
-
-FINGER_NAME_ALIASES = {
-    "thumb": ("thumb", "th"),
-    "index": ("index", "ff"),
-    "middle": ("middle", "mid", "mf"),
-    "ring": ("ring", "rf"),
-    "pinky": ("pinky", "little", "lf"),
-}
 
 
 def _env_cache_masked_set(
@@ -93,104 +86,49 @@ def _env_cache_masked_set(
         buf[env_ids] = value
 
 
-def _name_matches_alias(name: str, alias: str) -> bool:
-    """Match long aliases by substring and short aliases by token boundary."""
-    normalized = name.lower()
-    token = alias.lower()
-
-    if len(token) >= 3:
-        return token in normalized
-
-    if normalized.startswith(token):
-        return True
-
-    for delimiter in ("_", "-", ".", "/"):
-        if f"{delimiter}{token}" in normalized:
-            return True
-
-    return False
-
-
-def filter_hand_dof_names(
-    dof_names: list[str] | tuple[str, ...],
-    *,
-    excluded_fingers: list[str] | tuple[str, ...] = (),
-) -> tuple[str, ...]:
-    """Return DOF names excluding the provided semantic fingers."""
-    excluded_aliases = []
-    for finger in excluded_fingers:
-        aliases = FINGER_NAME_ALIASES.get(finger)
-        if aliases is None:
-            raise ValueError(f"Unsupported finger: {finger}")
-        excluded_aliases.extend(aliases)
-
-    if not excluded_aliases:
-        return tuple(dof_names)
-
-    return tuple(name for name in dof_names if not any(_name_matches_alias(name, alias) for alias in excluded_aliases))
-
-
-def frozen_link_names(
-    link_names: list[str] | tuple[str, ...],
-    dof_names: list[str] | tuple[str, ...],
-    frozen_dofs: list[str] | tuple[str, ...],
-) -> set[str]:
-    """Return the subset of ``link_names`` belonging to fully-frozen fingers.
-
-    A finger is considered frozen when it has at least one DOF and every one of
-    its DOFs appears in ``frozen_dofs`` (as produced by a partial frozen hand
-    controller). Such links are rigidly held relative to the palm, so tactile
-    sensors mounted on them carry no learnable signal.
-    """
-    if not frozen_dofs:
-        return set()
-    frozen_set = set(frozen_dofs)
-    frozen_aliases: list[str] = []
-    for aliases in FINGER_NAME_ALIASES.values():
-        finger_dofs = [name for name in dof_names if any(_name_matches_alias(name, alias) for alias in aliases)]
-        if finger_dofs and all(name in frozen_set for name in finger_dofs):
-            frozen_aliases.extend(aliases)
-    if not frozen_aliases:
-        return set()
-    return {link for link in link_names if any(_name_matches_alias(link, alias) for alias in frozen_aliases)}
-
-
 # ================== ACTIONS ==================
 
 
-@ACTION_TERM_REGISTRY.register()
-class PartialFrozenExplicitPDController(en.actions.ExplicitPDController):
-    """Delta explicit PD on active DOFs while frozen DOFs hold their reset pose."""
+@ACTION_MODIFIER_REGISTRY.register()
+class EmaSmoothing(ActionModifier):
+    """First-order low-pass on the position target: ``out = alpha * prev + (1 - alpha) * new``.
 
-    frozen_dofs: tuple[str, ...] = ()
+    Smoothness bought structurally rather than by taxing it. A reward penalty can only make
+    oscillation expensive, which leaves the policy free to pay; a filter makes a step-to-step
+    reversal unrepresentable. mjlab_hand runs its in-hand rotation this way at ``alpha`` 0.8, with
+    an action-rate penalty of only -1e-6.
 
-    def build(self) -> None:
-        super().build()
-        if not self.frozen_dofs:
-            self._frozen_dofs_idx_local = torch.empty(0, dtype=gs.tc_int, device=self.device)
-            self._frozen_hold_pos = torch.empty(self.num_envs, 0, device=self.device, dtype=self._kp.dtype)
-            return
-        _, frozen_idx = self.entity.find_named_dofs_idx_local(
-            list(self.frozen_dofs),
-            name_scope=self.entity.dofs_name,
-            preserve_order=True,
-        )
-        self._frozen_dofs_idx_local = torch.as_tensor(frozen_idx, dtype=gs.tc_int, device=self.device).contiguous()
-        n_frozen = len(frozen_idx)
-        self._frozen_hold_pos = torch.zeros(self.num_envs, n_frozen, device=self.device, dtype=self._kp.dtype)
+    ``alpha`` 0 is an exact no-op, which is the default, so adding this to the shared modifier
+    chain leaves every existing task's dynamics unchanged until a config opts in. The state is the
+    previous *filtered* target, so at ``alpha`` 0.8 a step change reaches 95% of its new value in
+    about 13 control steps (0.34 s at 40 Hz) -- worth checking against the task's own timescale
+    before turning it up.
+    """
+
+    alpha: float = 0.0
+
+    def build(self, num_envs: int, device: str, entity=None, dofs_idx_local=None) -> None:
+        n_dof = None if dofs_idx_local is None else len(dofs_idx_local)
+        self._prev = None if n_dof is None else torch.zeros(num_envs, n_dof, device=device)
+        self._seeded = torch.zeros(num_envs, dtype=torch.bool, device=device)
 
     def reset(self, envs_idx: (slice | torch.Tensor) | None = None) -> None:
-        super().reset(envs_idx)
-        if self._frozen_hold_pos.shape[-1] == 0:
-            return
-        pos = self.entity.get_dofs_pos(dofs_idx_local=self._frozen_dofs_idx_local)
         if envs_idx is None:
             envs_idx = slice(None)
-        self._frozen_hold_pos[envs_idx] = pos[envs_idx]
+        # Re-seed from the first post-reset target rather than zeroing: the reset pose is not the
+        # origin, and filtering toward zero would drag the hand open on every episode start.
+        self._seeded[envs_idx] = False
 
-    def apply_actions(self) -> None:
-        super().apply_actions()
-        self.entity.control_dofs_pos(self._frozen_hold_pos, dofs_idx_local=self._frozen_dofs_idx_local)
+    def modify_processed_action(self, processed_action: torch.Tensor) -> torch.Tensor:
+        if self.alpha <= 0.0 or self._prev is None:
+            return processed_action
+        fresh = ~self._seeded
+        if fresh.any():
+            self._prev[fresh] = processed_action[fresh]
+            self._seeded |= fresh
+        out = self.alpha * self._prev + (1.0 - self.alpha) * processed_action
+        self._prev.copy_(out.detach())
+        return out
 
 
 ACTION_MODIFIERS = Compose.configure(
@@ -200,6 +138,7 @@ ACTION_MODIFIERS = Compose.configure(
         TorqueOffset.configure(),
         GearBacklash.configure(),
         Deadband.configure(),
+        EmaSmoothing.configure(),
     ]
 )
 
@@ -211,14 +150,12 @@ HAND_CONTROLLER = en.actions.ExplicitPDController.configure(
     modifier=ACTION_MODIFIERS,
 )
 
-PARTIAL_HAND_CONTROLLER = PartialFrozenExplicitPDController.configure(
-    entity_name="robot",
-    # dofs_name=["*"], # set by task mod
-    reference_source=ReferenceSource.DEFAULT,
-    scale_ratio=0.5,
-    modifier=ACTION_MODIFIERS,
-)
-
+# Ranges bracket what system identification measured on the real XHand1 across its twelve joints
+# (`data/xhand_sysid/identify/stage3_kicks/params_identified.yaml`), rather than sitting inside it.
+# Deadband was fitted at 8e-6 to 0.021 rad and backlash at 3.6e-5 to 0.0154, so the old +-0.005 and
+# +-0.01 excluded values measured on a single physical hand before any unit-to-unit variation. kd
+# came out with a 3.3x spread joint to joint (8.1 to 26.8) against a +-5% band, kp within about
+# +-7% of its mean.
 CONTROLLER_RANDOMIZATIONS: dict[str, EventTerm] = dict(
     dofs_randomize_bias=en.events.RandomizeStartupDofsPosBias.configure(
         mode=en.EventMode.RESET,
@@ -229,33 +166,36 @@ CONTROLLER_RANDOMIZATIONS: dict[str, EventTerm] = dict(
     pd_gains=en.events.RandomizeKpKdGains.configure(
         mode=en.EventMode.RESET,
         entity_name="robot",
-        kp_range=(0.95, 1.05),
-        kd_range=(0.95, 1.05),
+        kp_range=(0.9, 1.1),
+        kd_range=(0.8, 1.25),
     ),
     motor_strength=en.events.RandomizeMotorStrength.configure(
         mode=en.EventMode.RESET,
         entity_name="robot",
         action_term_name="dofs_pos_controller",
-        motor_strength_range=(0.95, 1.05),
+        motor_strength_range=(0.9, 1.1),
     ),
     deadband=en.events.RandomizeDeadbandEpsilon.configure(
         mode=en.EventMode.RESET,
         entity_name="robot",
         action_term_name="dofs_pos_controller",
-        deadband_epsilon_range=(0.0, 0.005),
+        deadband_epsilon_range=(0.0, 0.02),
     ),
+    # Absolute N*m, not a ratio. `apply_as_ratio=True` would multiply the modifier's baseline
+    # `torque_kick`, which `ACTION_MODIFIERS` leaves at its default 0.0, so every draw resolved to
+    # 0 N*m and the term did nothing. The range brackets the 1.3e-4 to 1.6 N*m the XHand1 sysid
+    # fitted for stiction breakaway.
     kick=en.events.RandomizeConstantTorqueKick.configure(
         mode=en.EventMode.RESET,
         entity_name="robot",
         action_term_name="dofs_pos_controller",
-        torque_kick_range=(0.9, 1.1),
-        apply_as_ratio=True,
+        torque_kick_range=(0.0, 0.3),
     ),
     backlash=en.events.RandomizeGearBacklash.configure(
         mode=en.EventMode.RESET,
         entity_name="robot",
         action_term_name="dofs_pos_controller",
-        backlash_range=(0.0, 0.01),
+        backlash_range=(0.0, 0.016),
     ),
     torque_noise=en.events.RandomizeTorqueNoise.configure(
         mode=en.EventMode.INTERVAL,
@@ -264,6 +204,47 @@ CONTROLLER_RANDOMIZATIONS: dict[str, EventTerm] = dict(
         rfi_scale=0.1,
     ),
 )
+
+
+@ACTION_TERM_REGISTRY.register()
+class PointIKController(DifferentialIKController):
+    """Differential IK about a fixed point in the ``ee_link`` frame, rather than its origin.
+
+    ``DifferentialIKController`` solves for the ``ee_link`` origin. On a Franka the ``hand``
+    frame sits 0.103 m proximal of the fingertip pads, so a rotation delta there sweeps a
+    grasped object through ~10 mm per control step -- and the prong tips of a held plug
+    through ~15 mm, against a hole clearance of about 1 mm. Genesis's Jacobian already
+    accepts a point in the link frame, so naming the TCP makes the position rows that
+    point's linear velocity and turns a pure rotation delta into a wrist correction *about*
+    the TCP, which is what aligning a peg means.
+
+    ``ee_local_pos`` is in the ``ee_link`` frame; the zero default reproduces the base class.
+    """
+
+    ee_local_pos: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    def build(self) -> None:
+        super().build()
+        self._local_point = torch.as_tensor(self.ee_local_pos, dtype=gs.tc_float, device=self.device)
+
+    def compute(self, actions: torch.Tensor) -> None:
+        assert actions.shape == (self.num_envs, self.action_dim), (
+            f"Expected actions shape: (num_envs, {self.action_dim}), got {actions.shape=}"
+        )
+        self._prev_action[:] = self._raw_action
+        self._raw_action[:] = actions
+
+        delta_target = self._scale * torch.tanh(actions)
+        J = self.entity.get_jacobian(link=self._ee_link, local_point=self._local_point)
+        J = J[:, :, self._jac_dofs_idx]
+        if self._task_weight is not None:
+            J = J * self._task_weight.unsqueeze(-1)
+            delta_target = delta_target * self._task_weight
+        J_T = J.transpose(1, 2)
+        delta_q = (J_T @ torch.linalg.solve(J @ J_T + self.diag, delta_target).unsqueeze(-1)).squeeze(-1)
+        if self.max_dq is not None:
+            delta_q = delta_q.clamp(-self.max_dq, self.max_dq)
+        self._processed_action = delta_q + self.entity.get_dofs_pos(dofs_idx_local=self.dofs_idx_local)
 
 
 @ACTION_TERM_REGISTRY.register()
@@ -679,6 +660,106 @@ class TargetRotationCommand(BaseRotationCommand):
             self._resample(goal_reset_ids)
 
 
+@COMMAND_TERM_REGISTRY.register()
+class SteppingRotationCommand(BaseRotationCommand):
+    """
+    Shifting orientation goal for continuous in-hand rotation.
+
+    On time/env resample, the goal is ``delta_quat * default_root_quat`` (one world-axis
+    step from the object’s configured default pose, not its live pose).
+
+    On success, the goal advances by ``delta_quat * goal_quat`` — a further world-axis
+    step from the previous command orientation.
+    """
+
+    step_rad: float = math.pi / 2
+    rotation_axis_world: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    allowed_off_axis_error: float = math.inf
+
+    def __init__(self, env: EnvBase, options: CommandTermOptions):
+        super().__init__(env, options)
+
+        self._default_root_quat: torch.Tensor | None = None
+
+        dtype = self.quat.dtype
+        self.stats["on_axis_error"] = torch.zeros(self.num_envs, device=self.device, dtype=dtype)
+        self.stats["off_axis_error"] = torch.zeros(self.num_envs, device=self.device, dtype=dtype)
+
+    def build(self) -> None:
+        super().build()
+        _, self._default_root_quat = self.object.get_default_root_pose()
+        # Match ConstantOrientationCommand: set initial goal here so command is never
+        # the ctor identity quaternion before the first env reset.
+        self._resample_command(slice(None))
+        self._update_orientation_stats(advance_streak=False)
+
+    def __str__(self) -> str:
+        msg = "SteppingRotationCommand:\n"
+        msg += f"\tCommand dimension: {tuple(self.command.shape[1:])}\n"
+        msg += f"\tResampling time range: {self.resampling_time_range}\n"
+        msg += f"\tStep (rad): {self.step_rad}\n"
+        msg += f"\tRotation axis (world): {self.rotation_axis_world}"
+        return msg
+
+    def _apply_world_axis_step(self, envs_idx: slice | torch.Tensor, base_quat_all: torch.Tensor) -> None:
+        """Set ``self.quat[envs_idx]`` to ``delta_quat * base`` with ``base`` taken from ``base_quat_all``."""
+        envs_idx, n_envs = sanitize_envs_idx(envs_idx, self.num_envs, return_n_envs=True)
+        if isinstance(envs_idx, torch.Tensor) and envs_idx.dtype == torch.bool:
+            envs_idx = torch.where(envs_idx)[0]
+        if n_envs == 0:
+            return
+
+        base_quat = base_quat_all[envs_idx]
+        axis = torch.tensor(self.rotation_axis_world, device=self.device, dtype=base_quat.dtype)
+        axis = axis / (torch.norm(axis) + 1e-9)
+        axis_w = axis.unsqueeze(0).expand(n_envs, -1)
+        angles = torch.full((n_envs,), self.step_rad, device=self.device, dtype=base_quat.dtype)
+        step_quat = gu.axis_angle_to_quat(angles, axis_w)
+        self.quat[envs_idx] = gu.transform_quat_by_quat(base_quat, step_quat)
+        self.rotation[envs_idx] = quat_to_rot6d(self.quat[envs_idx])
+        self._sync_goal_vis_orientation(envs_idx)
+
+    def _resample_command(self, envs_idx: slice | torch.Tensor):
+        """Set goal to default root orientation rotated by ``step_rad`` about the world axis."""
+        assert self.object is not None and self._default_root_quat is not None
+        self._apply_world_axis_step(envs_idx, self._default_root_quat)
+
+    def _update_orientation_stats(self, *, advance_streak: bool = True) -> torch.Tensor:
+        """Success requires on-axis error < ``orientation_success_threshold`` AND off-axis error < ``allowed_off_axis_error``."""
+        assert self.object is not None
+        obj_quat = self.object.get_quat()
+        self.stats["orientation_error"][:] = quat_error_magnitude(obj_quat, self.quat)
+
+        axis_w = torch.as_tensor(self.rotation_axis_world, device=self.device, dtype=obj_quat.dtype).view(1, 3)
+        axis_w = axis_w / (torch.linalg.norm(axis_w, dim=-1, keepdim=True) + 1e-9)
+        axis_obj = gu.transform_by_quat(axis_w.expand(self.num_envs, -1), gu.inv_quat(obj_quat))
+        axis_obj = axis_obj / (torch.linalg.norm(axis_obj, dim=-1, keepdim=True) + 1e-9)
+
+        q_rel = gu.transform_quat_by_quat(gu.inv_quat(self.quat), obj_quat)
+        xi = _tc_quat_to_rotvec(q_rel)
+        xi_ax_signed = (xi * axis_obj).sum(dim=-1, keepdim=True)
+        xi_perp = xi - xi_ax_signed * axis_obj
+
+        on_axis_err = xi_ax_signed.squeeze(-1).abs()
+        off_axis_err = torch.linalg.norm(xi_perp, dim=-1)
+        self.stats["on_axis_error"][:] = on_axis_err
+        self.stats["off_axis_error"][:] = off_axis_err
+
+        success = (on_axis_err < self.orientation_success_threshold) & (off_axis_err < self.allowed_off_axis_error)
+        self._last_success = success
+        if advance_streak:
+            self.stats["consecutive_success"] += success.float()
+        return success
+
+    def _update_command(self) -> None:
+        """Advance the goal by another world-fixed step when on-axis error is below threshold and off-axis error is within bounds."""
+        success = self._update_orientation_stats()
+        if self.update_goal_on_success:
+            goal_reset_ids = success.nonzero(as_tuple=False).squeeze(-1)
+            if goal_reset_ids.numel() > 0:
+                self._apply_world_axis_step(goal_reset_ids, self.quat)
+
+
 # ================== OBSERVATIONS ==================
 
 
@@ -703,11 +784,18 @@ def goal_rot6d_diff(
 
 
 @OBSERVATION_TERM_REGISTRY.register()
+def goal_target_rot6d(env: EnvBase, *, command_name: str = "goal_quat") -> torch.Tensor:
+    """Command target orientation as 6D rotation (same frame as :func:`base_rot6d`)."""
+    command = env.command_manager.get_term(command_name)
+    return quat_to_rot6d(command.quat)
+
+
+@OBSERVATION_TERM_REGISTRY.register()
 class OrientationErrorObs(ObservationTerm):
     """Angular error (rad) between the command goal quaternion and the tracked entity.
 
     Caches the last ``quat_error_magnitude`` and reuses it until ``command.quat`` or the object quaternion
-    change, so multiple reward terms can read one computation per
+    change, so multiple reward terms and :class:`ScalarObsDeltaReward` can read one computation per
     post-physics state (including after env resets resample the goal).
     """
 
@@ -760,7 +848,7 @@ def _orientation_error_for_rewards(
 
 @OBSERVATION_TERM_REGISTRY.register()
 class TactileSensorRead(ObservationTerm):
-    """Read tactile observations from deploy extras when available, else sim sensors."""
+    """Read and reduce simulated tactile observations."""
 
     sensor_names: list[str] | None = None
     # How the within-step substep history (``history_length=DECIMATION``) is reduced
@@ -778,28 +866,7 @@ class TactileSensorRead(ObservationTerm):
                 all_sensor_names,
                 preserve_order=True,
             )
-        # Keep the matched names alongside the sensor handles so the deploy path
-        # can map each sim sensor back to its attached fingertip link (and from
-        # there to the real-hand finger id).
-        self._sensor_names = list(matched_sensor_names)
         self._sensors = [(self._env.sensors[name], spec_for_sensor_name(name)) for name in matched_sensor_names]
-        # Cache the per-sensor output feature count the sim path produces. The
-        # deploy path's ``xhand1_func`` outputs a single per-finger value (1 for
-        # ``bool``, 3 for ``agg_force``); we tile each per-finger real reading
-        # up to ``_sim_per_sensor_size`` so the deploy obs matches the sim obs
-        # the policy was trained on -- regardless of probe count, history
-        # length, or temporal_reduction mode.
-        self._sim_per_sensor_size: list[int] = []
-        for sensor, spec in self._sensors:
-            postprocess = spec.postprocess if spec is not None else postprocess_generic
-            sim_feat = postprocess(
-                sensor.read(),
-                sensor=sensor,
-                num_envs=self.num_envs,
-                device=self.device,
-                temporal_reduction=self.temporal_reduction,
-            )
-            self._sim_per_sensor_size.append(int(sim_feat.shape[-1]))
 
     def _read_sim_sensors(self) -> torch.Tensor:
         sensor_readings: list[torch.Tensor] = []
@@ -816,116 +883,93 @@ class TactileSensorRead(ObservationTerm):
             )
         return torch.cat(sensor_readings, dim=-1)
 
-    def _compute_deploy_tactile(self) -> torch.Tensor | None:
-        try:
-            robot_entity = self._env.entities["robot"]
-        except Exception:
-            return None
-        extra = getattr(robot_entity, "extra", None)
-        if not isinstance(extra, dict):
-            return None
-
-        tactile_sensor_type = extra.get("tactile_sensor_type")
-        spec = TACTILE_SENSORS.get(tactile_sensor_type) if tactile_sensor_type else None
-        if spec is None or spec.xhand1_func is None:
-            return None
-
-        fingertip_sensors = extra.get("fingertip_sensors")
-        if not isinstance(fingertip_sensors, dict):
-            raise RuntimeError("Deploy tactile observation expects RobotState.extra['fingertip_sensors'].")
-
-        tactile_bool_threshold = float(extra.get("tactile_bool_threshold", 0.0))
-        if tactile_sensor_type in ("bool", "agg_bool") and tactile_bool_threshold < 0.0:
-            raise RuntimeError(
-                f"Deploy tactile {tactile_sensor_type!r} mode requires a positive tactile_bool_threshold."
-            )
-
-        # Drive iteration off the *sim* tactile sensors, not the real-hand fingertip_sensors
-        # dict, so the deploy obs has exactly one entry per sim sensor in the same order
-        # (and same total feature count) that ``_read_sim_sensors`` would produce at build
-        # time. The real hand always reports all five fingertips; if the sim config only
-        # sensores a subset (e.g. a partial-hand controller freezing fingers), reading every
-        # real finger would emit more features than the pre-allocated obs buffer.
-        from tactile_compare import FINGER_IDS  # late import: src/ is a flat package
-
-        # ``fingertip_links`` lives on the robot *options*' metadata (a ClassVar
-        # on e.g. ``SharpaHand`` / ``XHand1``), not on the runtime entity, so
-        # reach back through ``env.scene_options`` to get it.
-        robot_options = getattr(getattr(self._env, "scene_options", None), "robot", None)
-        robot_meta = getattr(robot_options, "metadata", None)
-        fingertip_links = list(getattr(robot_meta, "fingertip_links", None) or ())
-        # Canonical position i in the robot's fingertip_links corresponds to FINGER_IDS[i]
-        # on the xhand1 (thumb, index, mid, ring, pinky); see tactile_compare.FINGER_NAMES.
-        link_to_finger_id = {link: fid for link, fid in zip(fingertip_links, FINGER_IDS)}
-        prefix = f"tactile_{tactile_sensor_type}_"
-
-        sensor_readings: list[torch.Tensor] = []
-        for sensor_name, (_sensor, sensor_spec), sim_size in zip(
-            self._sensor_names, self._sensors, self._sim_per_sensor_size, strict=True
-        ):
-            if sensor_spec is None or sensor_spec.xhand1_func is None:
-                continue
-            link = sensor_name.removeprefix(prefix)
-            finger_id = link_to_finger_id.get(link)
-            if finger_id is None:
-                raise RuntimeError(
-                    f"Sim tactile sensor {sensor_name!r} has no matching real-hand finger; "
-                    f"link {link!r} is not in robot.metadata.fingertip_links={fingertip_links!r}."
-                )
-            reading = fingertip_sensors.get(finger_id)
-            if not isinstance(reading, dict):
-                raise RuntimeError(
-                    f"Real hand did not report fingertip_sensors[{finger_id}] for sim sensor {sensor_name!r}."
-                )
-            deploy_reading = sensor_spec.xhand1_func(
-                reading, device=self.device, threshold=tactile_bool_threshold
-            )
-            # Tile the per-finger real reading up to the sim's per-sensor feature count.
-            # The real hand can only resolve one fingertip-aggregate value per finger
-            # (``calc_pressure`` for agg_force, the threshold bit for bool), so every
-            # taxel/substep slot on that finger gets the same value. ``repeat_interleave``
-            # along the last axis lays the deploy features in [v0_repeat, v1_repeat, ...]
-            # order, matching how the sim postprocess interleaves the history axis into
-            # each innermost feature.
-            deploy_size = int(deploy_reading.shape[-1])
-            if sim_size % deploy_size != 0:
-                raise RuntimeError(
-                    f"Cannot tile deploy reading for {sensor_name!r}: sim per-sensor size "
-                    f"{sim_size} is not a multiple of deploy per-finger size {deploy_size}."
-                )
-            factor = sim_size // deploy_size
-            if factor > 1:
-                deploy_reading = deploy_reading.repeat_interleave(factor, dim=-1)
-            sensor_readings.append(deploy_reading)
-
-        if not sensor_readings:
-            return None
-
-        tactile_obs = torch.cat(sensor_readings, dim=-1)
-        if tactile_obs.shape[0] != self.num_envs:
-            tactile_obs = tactile_obs.expand(self.num_envs, -1)
-        return tactile_obs
-
     def compute(self, *args, **kwargs) -> torch.Tensor:
-        data = self._compute_deploy_tactile()
-        self._cached = data if data is not None else self._read_sim_sensors()
-        return self._cached
+        return self._read_sim_sensors()
 
 
 @OBSERVATION_TERM_REGISTRY.register()
 class CachedObs(ObservationTerm):
     default_value: float = 0.0
+    width: int = 1
 
     def __init__(self, env: EnvBase, options: ObservationTermOptions):
         super().__init__(env=env, options=options)
         self.dtype = torch.float32
-        self._cached = torch.full((self.num_envs, 1), self.default_value, device=self.device, dtype=self.dtype)
+        self._cached = torch.full((self.num_envs, self.width), self.default_value, device=self.device, dtype=self.dtype)
 
     def compute(self, *args, **kwargs) -> torch.Tensor:
         return self._cached
 
 
+@OBSERVATION_TERM_REGISTRY.register()
+class ObjectSizeObs(ObservationTerm):
+    """Static object dimensions as ``[height_z, width_xy]`` in meters."""
+
+    entity_name: str = "obj"
+
+    def __init__(self, env: EnvBase, options: ObservationTermOptions):
+        super().__init__(env=env, options=options)
+        self._buf = torch.zeros(self.num_envs, 2, device=self.device, dtype=torch.float32)
+
+    def build(self) -> None:
+        super().build()
+        aabb = self._env.entities[self.entity_name].get_AABB()
+        if aabb.ndim == 2:
+            extents = (aabb[1] - aabb[0]).unsqueeze(0).expand(self.num_envs, -1)
+        else:
+            extents = aabb[:, 1, :] - aabb[:, 0, :]
+        height = extents[:, 2:3]
+        width = torch.amax(extents[:, :2], dim=-1, keepdim=True)
+        self._buf = torch.cat((height, width), dim=-1).to(device=self.device, dtype=torch.float32)
+
+    def compute(self, *args, **kwargs) -> torch.Tensor:
+        return self._buf
+
+
 # ================== REWARDS ==================
+
+
+@REWARD_TERM_REGISTRY.register()
+class ScalarObsDeltaReward(RewardTerm):
+    """Reward equal to the per-step drop in a scalar observation term.
+
+    Computes ``prev - current`` where *current* is the latest output of the named
+    observation term (same computation as in observations; call before noise/scale
+    in the observation pipeline). Optional clipping discards negative deltas so
+    sudden increases (e.g. goal resampling) are not penalized.
+
+    The observation term must return shape ``(num_envs,)`` or ``(num_envs, 1)``.
+    """
+
+    obs_term_name: str = ""
+    clip_negative: bool = False
+
+    def build(self) -> None:
+        super().build()
+        self._obs_term = None
+        self._prev = torch.zeros(self.num_envs, device=self.device, dtype=gs.tc_float)
+
+    def reset(self, envs_idx: torch.Tensor | slice | None = None) -> None:
+        if self._obs_term:
+            if envs_idx is None:
+                envs_idx = slice(None)
+            cur = self._obs_term.compute()
+            if cur.ndim == 2 and cur.shape[-1] == 1:
+                cur = cur.squeeze(-1)
+            self._prev[envs_idx] = cur[envs_idx]
+
+    def compute(self, envs_idx: slice | torch.Tensor | None = None) -> torch.Tensor:
+        if self._obs_term is None:
+            self._obs_term = self._env.observation_manager.get_term(self.obs_term_name)
+
+        cur = self._obs_term.compute()
+        if cur.ndim == 2 and cur.shape[-1] == 1:
+            cur = cur.squeeze(-1)
+        delta = self._prev - cur
+        if self.clip_negative:
+            delta = torch.clamp(delta, min=0.0)
+        self._prev.copy_(cur.detach())
+        return delta
 
 
 def _tc_quat_to_rotvec(quat: torch.Tensor) -> torch.Tensor:
@@ -1031,8 +1075,58 @@ class AxisRotationProgressReward(RewardTerm):
 
 
 @REWARD_TERM_REGISTRY.register()
+class PalmApproachReward(RewardTerm):
+    """Reward for approaching the target object."""
+
+    robot_hand_name: str = "robot"
+    object_name: str = "obj"
+    sigma: float = 0.1
+
+    def build(self) -> None:
+        super().build()
+        self.robot = self._env.entities[self.robot_hand_name]
+        self.obj = self._env.entities[self.object_name]
+        self.link = self.robot.get_link(self.robot.metadata.palm_link)
+        self.local_offset = torch.tensor(self.robot.metadata.grasp_center, dtype=gs.tc_float, device=self.device)
+        # self.debug_object = None
+
+    def compute(self, envs_idx: slice | torch.Tensor | None = None) -> torch.Tensor:
+        palm_pos = self.link.get_pos() + gu.transform_by_quat(self.local_offset, self.link.get_quat())
+        # if self.debug_object:
+        #     self._env.scene.clear_debug_object(self.debug_object)
+        # self.debug_object = self._env.scene.draw_debug_sphere(palm_pos, 0.01, (1.0, 0.0, 0.0))
+        obj_pos = self.obj.get_pos()
+        dist_sq = torch.sum(torch.square(palm_pos - obj_pos), dim=-1)
+        return torch.exp(-dist_sq / (self.sigma**2))
+
+
+@REWARD_TERM_REGISTRY.register()
+class LiftReward(RewardTerm):
+    """Reward for lifting the object above its resting height (lowest AABB z vs target plane)."""
+
+    object_name: str = "obj"
+    base_z: float = 0.0
+    target_z: float = 0.05
+
+    def build(self) -> None:
+        super().build()
+        self._obj = self._env.entities[self.object_name]
+        aabb = self._obj.get_AABB()
+        self._center_to_bottom_z = (aabb[:, 1, 2] - aabb[:, 0, 2]) / 2.0
+
+    def compute(self, envs_idx: slice | torch.Tensor | None = None) -> torch.Tensor:
+        obj_bottom_z = self._obj.get_pos()[:, 2] - self._center_to_bottom_z
+        return torch.clamp((obj_bottom_z - self.base_z) / self.target_z, min=0.0, max=1.0)
+
+
+@REWARD_TERM_REGISTRY.register()
 def surface_distance_reward(
-    env: EnvBase, *, obs_name: str = "surface_distance", nearest_k: int = -1, sigma: float = 0.1
+    env: EnvBase,
+    *,
+    obs_name: str = "surface_distance",
+    nearest_k: int = -1,
+    sigma: float = 0.1,
+    average: bool = False,
 ) -> torch.Tensor:
     """
     Reward based on surface distance sensor readings.
@@ -1056,7 +1150,8 @@ def surface_distance_reward(
         nearest_dist_sq = dist_sq
     else:
         nearest_dist_sq, _ = torch.topk(dist_sq, k=k, largest=False, dim=-1)
-    return torch.exp(-nearest_dist_sq / sigma**2).sum(dim=-1)
+    proximity = torch.exp(-nearest_dist_sq / sigma**2)
+    return proximity.mean(dim=-1) if average else proximity.sum(dim=-1)
 
 
 @REWARD_TERM_REGISTRY.register()
@@ -1130,7 +1225,7 @@ def rotation_reward(
         return torch.zeros(env.num_envs, device=env.device)
 
     # Compute angular difference (quat_mul(curr, conjugate(prev)))
-    quat_diff = quat_mul(obj_quat, quat_conjugate(env._prev_obj_quat))
+    quat_diff = quat_mul(obj_quat, inv_quat(env._prev_obj_quat))
 
     # Angular velocity = axis_angle / dt
     axis_angle = axis_angle_from_quat(quat_diff)
@@ -1167,10 +1262,36 @@ def termination_penalty(
     computed before reward each step (``EnvBase`` step order), so no work is repeated.
     """
     tm = env.termination_manager
-    fired = tm.get_term(termination_names[0]).clone()
+    fired = tm.get_term_dones(termination_names[0]).clone()
     for name in termination_names[1:]:
-        fired |= tm.get_term(name)
+        fired |= tm.get_term_dones(name)
     return fired.float()
+
+
+@REWARD_TERM_REGISTRY.register()
+class TrackPositionInvL2(RewardTerm):
+    """Reward for keeping the object in the goal position."""
+
+    object_name: str = "obj"
+    goal_pos: tuple[float, float, float] | None = None
+
+    def build(self) -> None:
+        super().build()
+        self._obj = self._env.entities[self.object_name]
+        raw = self.goal_pos if self.goal_pos is not None else self._obj.default_root_pos
+        goal = torch.as_tensor(raw, device=self.device, dtype=gs.tc_float).reshape(-1, 3)
+        if goal.shape[0] == 1:
+            self._goal_pos = goal.expand(self.num_envs, -1).contiguous()
+        elif goal.shape[0] == self.num_envs:
+            self._goal_pos = goal.contiguous()
+        else:
+            raise ValueError(
+                f"{type(self).__name__}: goal position must be (3,), (1, 3), or (num_envs, 3); "
+                f"got {tuple(goal.shape)} for num_envs={self.num_envs}."
+            )
+
+    def compute(self, envs_idx: slice | torch.Tensor | None = None) -> torch.Tensor:
+        return torch.norm(self._goal_pos - self._obj.get_pos(), p=2, dim=-1)
 
 
 @REWARD_TERM_REGISTRY.register()
@@ -1238,6 +1359,23 @@ def object_dist_penalty(
 
 
 @REWARD_TERM_REGISTRY.register()
+def object_linvel_penalty(env: EnvBase, *, entity_name: str = "obj") -> torch.Tensor:
+    """Penalty for object linear movement (want rotation without translation)."""
+    obj = env.entities[entity_name]
+
+    if not hasattr(env, "_prev_obj_pos"):
+        env._prev_obj_pos = obj.get_pos().clone()
+        return torch.zeros(env.num_envs, device=env.device)
+
+    dt = env.env_options.sim_dt * env.env_options.decimation
+    linvel = (obj.get_pos() - env._prev_obj_pos) / dt
+
+    env._prev_obj_pos = obj.get_pos().clone()
+
+    return torch.norm(linvel, p=1, dim=-1)
+
+
+@REWARD_TERM_REGISTRY.register()
 def pose_diff_penalty(env: EnvBase, *, entity_name: str = "robot") -> torch.Tensor:
     """Penalty for deviating from initial hand pose."""
     robot = env.entities[entity_name]
@@ -1249,6 +1387,58 @@ def pose_diff_penalty(env: EnvBase, *, entity_name: str = "robot") -> torch.Tens
     pose_diff = current_pose - env._init_hand_pose
 
     return (pose_diff**2).sum(dim=-1)
+
+
+@REWARD_TERM_REGISTRY.register()
+def joint_vel_penalty(
+    env: EnvBase,
+    *,
+    entity_name: str = "robot",
+) -> torch.Tensor:
+    """Joint velocity penalty: penalize large joint velocities."""
+    hand = env.entities[entity_name]
+    dof_vel = hand.get_dofs_vel()
+    return torch.sum(dof_vel**2, dim=-1)
+
+
+@REWARD_TERM_REGISTRY.register()
+def torque_penalty(env: EnvBase, *, entity_name: str = "robot") -> torch.Tensor:
+    """Penalty for high control effort (control forces squared)."""
+    robot = env.entities[entity_name]
+    control_forces = robot.get_dofs_control_force(robot.dofs_idx_local)
+    return (control_forces**2).sum(dim=-1)
+
+
+@REWARD_TERM_REGISTRY.register()
+def dofs_pos_limits_penalty(
+    env: EnvBase,
+    *,
+    entity_name: str = "robot",
+    margin: float = 0.05,
+    dofs_name: list[str] | None = None,
+) -> torch.Tensor:
+    """Penalty for joint positions within ``margin`` (rad) of their mechanical limits.
+
+    A margin off the limits, rather than ``en.rewards.dofs_pos_limits``' band of 90% of each
+    range about its midpoint. The hands' neutral pose sits at the edge of most ranges, so that
+    band charges ~0.9 rad of violation every step, much of it on DOFs the policy cannot move.
+
+    ``dofs_name`` restricts the penalty to a subset. Name it whenever the entity carries a DOF
+    whose travel is under ``2 * margin``: the band inverts there and both the lower and upper
+    terms then charge every step, forever. A Panda finger (range 0.04) is such a DOF.
+    """
+    robot = env.entities[entity_name]
+    limits = robot.default_dofs_pos_limits
+    if limits.ndim == 3:
+        limits = limits[0]
+    dofs_pos = robot.get_dofs_pos()
+    if dofs_name is not None:
+        _, dofs_idx = robot.find_named_dofs_idx_local(dofs_name, name_scope=robot.dofs_name)
+        idx = torch.as_tensor(dofs_idx, dtype=torch.long, device=dofs_pos.device)
+        limits = limits[idx]
+        dofs_pos = dofs_pos[:, idx]
+    band = torch.stack([limits[:, 0] + margin, limits[:, 1] - margin], dim=-1)
+    return soft_dof_pos_violation(dofs_pos, band).sum(dim=-1)
 
 
 @REWARD_TERM_REGISTRY.register()
@@ -1278,6 +1468,22 @@ def ee_work_penalty(env: EnvBase, *, entity_name: str = "robot") -> torch.Tensor
 
     work = (control_forces * dof_vel).sum(dim=-1)
     return work**2 / control_forces.shape[-1]
+
+
+@REWARD_TERM_REGISTRY.register()
+def fall_penalty(
+    env: EnvBase,
+    *,
+    entity_name: str = "obj",
+    reset_height_threshold: float = 0.0,
+) -> torch.Tensor:
+    """Penalty when object falls below threshold."""
+    obj = env.entities[entity_name]
+    obj_pos = obj.get_pos()
+
+    is_falling = obj_pos[:, 2] < reset_height_threshold
+
+    return is_falling.float() * -10.0
 
 
 # ================== METRICS ==================
@@ -1337,6 +1543,97 @@ class UpdateCurriculumWeights(MetricTerm):
 
 
 @EVENT_TERM_REGISTRY.register()
+class RandomizeDofsStartPos(EventTerm):
+    """Domain-randomize joint targets or initial poses for an action term's DOFs.
+
+    ``dofs_pos_range`` is a **fraction along each DOF's position limits** from lower
+    to upper (0 = ``q_min``, 1 = ``q_max``): sample ``t ~ U(low, high)``, clamp to
+    ``[0, 1]``, then ``q = q_min + t * (q_max - q_min)``.
+
+    Eden's built-in :class:`eden.events.RandomizeDofsPosOffset` writes to
+    ``term._offset``; delta controllers never build that tensor, so we set entity
+    DOF positions via ``set_dofs_pos(..., zero_velocity=True)``. If ``_offset`` is
+    a 2D tensor (implicit / explicit PD), we write the same limit-interpolated
+    targets into ``_offset`` (``use_default_offset`` is ignored for this term).
+    """
+
+    entity_name: str = "robot"
+    action_term_name: str = "dofs_pos_controller"
+    dofs_pos_ratio_range: tuple[float, float] = (0.0, 1.0)
+
+    def __init__(self, env: EnvBase, options: EventTermOptions):
+        super().__init__(env=env, options=options)
+        self._entity: RigidEntity | None = None
+        self._term: ActionTerm | None = None
+        self._lim_lo: torch.Tensor | None = None
+        self._lim_hi: torch.Tensor | None = None
+
+    def build(self) -> None:
+        super().build()
+        self._entity = self._env.entities[self.entity_name]
+        self._term = self._env.action_manager.get_term(self.action_term_name)
+        lo, hi = self._entity.get_dofs_limit(dofs_idx_local=self._term.dofs_idx_local)
+        self._lim_lo, self._lim_hi = self._broadcast_limits_to_envs(lo, hi)
+        off = getattr(self._term, "_offset", None)
+        if isinstance(off, torch.Tensor) and off.dim() == 2:
+            if off.shape[0] != self.num_envs:
+                self._term._offset = off.repeat(self.num_envs, 1)
+
+    def _broadcast_limits_to_envs(self, lo: torch.Tensor, hi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        n = self.num_envs
+        lo = lo.to(device=self.device, dtype=gs.tc_float)
+        hi = hi.to(device=self.device, dtype=gs.tc_float)
+        if lo.ndim == 1:
+            lo = lo.unsqueeze(0)
+            hi = hi.unsqueeze(0)
+        if lo.shape[0] == 1:
+            lo = lo.expand(n, -1)
+            hi = hi.expand(n, -1)
+        elif lo.shape[0] != n:
+            lo = lo[:n]
+            hi = hi[:n]
+        return lo.contiguous(), hi.contiguous()
+
+    def _pos_from_limit_fraction(self, envs_idx: slice | torch.Tensor, n_envs: int) -> torch.Tensor:
+        """``(n_envs, n_dof)`` positions: ``q_min + t * (q_max - q_min)`` with ``t ~ U(range)`` clamped to ``[0, 1]``."""
+        assert self._term is not None
+        assert self._lim_lo is not None and self._lim_hi is not None
+        n_dof = len(self._term.dofs_name)
+        t = sample_uniform(
+            self.dofs_pos_ratio_range[0],
+            self.dofs_pos_ratio_range[1],
+            (n_envs, n_dof),
+            device=self.device,
+        ).clamp(0.0, 1.0)
+        lo_e = self._lim_lo[envs_idx]
+        hi_e = self._lim_hi[envs_idx]
+        return lo_e + t * (hi_e - lo_e)
+
+    def compute(self, envs_idx: slice | torch.Tensor | None = None) -> None:
+        assert self._entity is not None and self._term is not None
+        assert self._lim_lo is not None and self._lim_hi is not None
+        envs_idx, n_envs = sanitize_envs_idx(envs_idx, self.num_envs, return_n_envs=True)
+        if isinstance(envs_idx, torch.Tensor) and envs_idx.dtype == torch.bool:
+            envs_idx = torch.where(envs_idx)[0]
+        if n_envs == 0:
+            return
+
+        new_pos = self._pos_from_limit_fraction(envs_idx, n_envs)
+
+        off_t = getattr(self._term, "_offset", None)
+        if isinstance(off_t, torch.Tensor) and off_t.dim() == 2:
+            self._term._offset[envs_idx] = new_pos
+            return
+
+        self._entity.set_dofs_pos(
+            new_pos,
+            self._term.dofs_idx_local,
+            envs_idx,
+            zero_velocity=True,
+        )
+
+
+@EVENT_TERM_REGISTRY.register()
 class SetSampledBottomAlignedPos(EventTerm):
     """Place the entity at a sampled xy with bottom-aligned z using precomputed AABB offsets."""
 
@@ -1355,11 +1652,14 @@ class SetSampledBottomAlignedPos(EventTerm):
     def build(self) -> None:
         super().build()
         self._entity = self._env.entities[self.entity_name]
-        _, self.quat = self._entity.get_default_root_pose()
+        pos, self.quat = self._entity.get_default_root_pose()
+        self._entity.set_pos(pos)
         self._entity.set_quat(self.quat)
         aabb = self._entity.get_AABB()
-        half_height_z = (aabb[:, 1, 2] - aabb[:, 0, 2]) / 2.0
-        self.offset_z = half_height_z + self.pos_z
+        # Measure the origin's height above the lowest point rather than assuming a centred origin:
+        # Genesis puts a mesh link's frame at its centre of mass, which for a mug sits well off the
+        # AABB centre.
+        self.offset_z = self.pos_z + (pos[:, 2] - aabb[:, 0, 2])
 
     def compute(self, envs_idx: slice | torch.Tensor | None = None) -> None:
         envs_idx, n_envs = sanitize_envs_idx(envs_idx, self.num_envs, return_n_envs=True)
@@ -1410,8 +1710,7 @@ class LoadGraspPose(EventTerm):
         self._robot_dof_name_to_grasp_idx = {name: i for i, name in enumerate(self.robot.dofs_name)}
 
         # Cache the sampled grasp target on the env because several downstream
-        # screwdriver terms read it after reset: screwdriver frozen pinkie/ring-grasp control
-        # using ResetRobotFromCachedGrasp.
+        # screwdriver terms read it after reset, e.g. ResetRobotFromCachedGrasp.
         self._env._sampled_grasp_indices = torch.full((self.num_envs,), -1, device=self.device, dtype=torch.long)
         self._env._sampled_grasp_joint_pos = torch.zeros(
             (self.num_envs, len(self.robot.dofs_name)), device=self.device, dtype=gs.tc_float
@@ -1434,8 +1733,14 @@ class LoadGraspPose(EventTerm):
         hand_name = next((n for n, c in ROBOT_REGISTRY if c is robot_options_cls), None)
         self.grasps_path = self.grasps_paths.get(hand_name, "") if hand_name is not None else ""
         if self.grasps_path and Path(self.grasps_path).exists():
-            grasp_data = torch.load(self.grasps_path, map_location=self.device)
+            grasp_data = torch.load(self.grasps_path, weights_only=False, map_location=self.device)
             self.grasp_joint_pos = grasp_data["joint_pos"]  # (N, num_dofs)
+            # A loaded grasp can need a holding target different from its settled
+            # joint pose. Preserve both instead of dropping the contact preload.
+            self.grasp_joint_target = grasp_data.get("joint_target", self.grasp_joint_pos)
+            assert self.grasp_joint_target.shape == self.grasp_joint_pos.shape
+            if "joint_names" in grasp_data:
+                assert list(grasp_data["joint_names"]) == list(self.robot.dofs_name), "Grasp joint order mismatch"
             self.grasp_robot_pos = grasp_data.get("robot_pos")  # (N, 3) optional
             self.grasp_robot_quat = grasp_data.get("robot_quat")  # (N, 4) optional
             self.grasp_obj_pos = grasp_data.get("obj_pos")  # (N, 3) optional
@@ -1647,18 +1952,27 @@ class LoadGraspPose(EventTerm):
 
         term_dof_names = tuple(getattr(self.action_term, "dofs_name", ()) or ())
         term_grasp_pos = self._sampled_pos_for_dofs(sampled_joint_pos, term_dof_names)
+        if term_grasp_pos is not None:
+            if not hasattr(self.action_term, "_grasp_reset_target"):
+                self.action_term._grasp_reset_target = torch.zeros(
+                    (self.num_envs, term_grasp_pos.shape[-1]), device=self.device, dtype=term_grasp_pos.dtype
+                )
+            self.action_term._grasp_reset_target[envs_idx] = term_grasp_pos
+
+        # An ACCUMULATE controller keeps a running target and requires the offset to stay
+        # zero, so seed `_default_target` rather than the running target: `action_manager.reset`
+        # runs after RESET events and copies the former over the latter.
+        default_target = getattr(self.action_term, "_default_target", None)
+        accumulates = isinstance(default_target, torch.Tensor)
+        if term_grasp_pos is not None and accumulates:
+            default_target[envs_idx] = term_grasp_pos
+
         off_t = getattr(self.action_term, "_offset", None)
-        if term_grasp_pos is not None and isinstance(off_t, torch.Tensor) and off_t.dim() == 2:
+        if term_grasp_pos is not None and not accumulates and isinstance(off_t, torch.Tensor) and off_t.dim() == 2:
             if off_t.shape[0] != self.num_envs:
                 self.action_term._offset = off_t.repeat(self.num_envs, 1)
                 off_t = self.action_term._offset
             off_t[envs_idx] = term_grasp_pos + self._offset_from_configured_action_offset(term_dof_names)
-
-        frozen_hold_pos = getattr(self.action_term, "_frozen_hold_pos", None)
-        frozen_dof_names = tuple(getattr(self.action_term, "frozen_dofs", ()) or ())
-        frozen_grasp_pos = self._sampled_pos_for_dofs(sampled_joint_pos, frozen_dof_names)
-        if frozen_grasp_pos is not None and isinstance(frozen_hold_pos, torch.Tensor) and frozen_hold_pos.dim() == 2:
-            frozen_hold_pos[envs_idx] = frozen_grasp_pos
 
     def compute(self, envs_idx: slice | torch.Tensor | None = None) -> None:
         """Sample and apply a random grasp from the precomputed set."""
@@ -1703,7 +2017,8 @@ class LoadGraspPose(EventTerm):
         self._env._sampled_grasp_indices[envs_idx] = grasp_indices
         self._env._sampled_grasp_joint_pos[envs_idx] = sampled_joint_pos
         self.robot.set_dofs_pos(sampled_joint_pos, self.robot.dofs_idx_local, envs_idx)
-        self._sync_action_term_to_grasp(envs_idx, sampled_joint_pos)
+        sampled_joint_target = getattr(self, "grasp_joint_target", self.grasp_joint_pos)[grasp_indices]
+        self._sync_action_term_to_grasp(envs_idx, sampled_joint_target)
 
         if self.has_obj_pose:
             # Set object pose to sampled grasp poses only when the grasp file stores it.
@@ -1836,7 +2151,209 @@ class RandomizeMassShiftWithObs(en.events.RandomizeMassShift):
             obs_term._cached[envs_idx] = mass[envs_idx]
 
 
+@EVENT_TERM_REGISTRY.register()
+class RandomizeMassScaleWithObs(EventTerm):
+    """Randomize object mass by a multiplicative factor and expose the resulting mass."""
+
+    entity_name: str = "obj"
+    links_name: list[str] = ["*"]
+    mass_scale_range: tuple[float, float] = (0.5, 1.5)
+    obs_name: str = "mass"
+
+    def build(self) -> None:
+        super().build()
+        if self.mass_scale_range[0] <= 0 or self.mass_scale_range[1] < self.mass_scale_range[0]:
+            raise ValueError(f"{type(self).__name__}: mass_scale_range must be positive and ordered")
+        self.entity = self._env.entities[self.entity_name]
+        _, links_idx_local = self.entity.find_named_links_idx_local(self.links_name)
+        if not len(links_idx_local):
+            raise ValueError(f"{type(self).__name__}: links_name={self.links_name} matched no links")
+        self._links_idx_local = torch.as_tensor(links_idx_local, device=self.device, dtype=gs.tc_int).contiguous()
+        self._nominal_mass = self.entity.get_links_inertial_mass(self._links_idx_local).clone()
+
+    def compute(self, envs_idx: slice | torch.Tensor | None = None) -> None:
+        if envs_idx is None:
+            envs_idx = slice(None)
+        scale = sample_uniform(
+            self.mass_scale_range[0],
+            self.mass_scale_range[1],
+            (self.num_envs, len(self._links_idx_local)),
+            device=self.device,
+        )[envs_idx]
+        nominal_mass = self._nominal_mass[envs_idx]
+        self.entity.set_mass_shift(
+            nominal_mass * (scale - 1.0),
+            ls_idx_local=self._links_idx_local,
+            envs_idx=envs_idx,
+        )
+        self._env.observation_manager.get_term(self.obs_name)._cached[envs_idx] = nominal_mass * scale
+
+
+@EVENT_TERM_REGISTRY.register()
+class RandomizeComShiftWithObs(en.events.RandomizeComShift):
+    """Randomize a link's centre of mass and expose the shift as a cached observation.
+
+    The base term does not keep the shift it applies, leaving a privileged policy no way to
+    read the value it is meant to be privileged about. ``obs_name`` must be a
+    :class:`CachedObs` of ``width=3``; the shift is in metres along the link's own axes.
+    """
+
+    obs_name: str = "com"
+
+    def compute(self, envs_idx: slice | torch.Tensor | None = None) -> None:
+        if envs_idx is None:
+            envs_idx = slice(None)
+
+        com_shift = torch.cat(
+            [
+                self._sample_com_shift_axis(self.com_shift_x_range),
+                self._sample_com_shift_axis(self.com_shift_y_range),
+                self._sample_com_shift_axis(self.com_shift_z_range),
+            ],
+            dim=-1,
+        )[envs_idx]
+
+        self.entity.set_COM_shift(com_shift, ls_idx_local=self.ls_idx_local, envs_idx=envs_idx)
+
+        obs_term = self._env.observation_manager.get_term(self.obs_name)
+        # (n_envs, n_links, 3) -> (n_envs, 3); these objects are single-link.
+        obs_term._cached[envs_idx] = com_shift[:, 0, :].to(dtype=obs_term.dtype)
+
+
+@EVENT_TERM_REGISTRY.register()
+class RandomizeDofsFrictionOrDamping(EventTerm):
+    """Randomize selected DOF friction-like coefficients at reset/startup.
+
+    Uses `set_dofs_friction` when available; falls back to `set_dofs_damping`.
+    """
+
+    entity_name: str = ""
+    dofs_name: str | list[str] = ""
+    friction_range: tuple[float, float] = (0.0, 0.05)
+
+    if TYPE_CHECKING:
+        entity: Entity
+
+    def __init__(self, env: EnvBase, options: EventTermOptions):
+        super().__init__(env=env, options=options)
+        self.entity: Entity = env.entities[self.entity_name]
+        _, dofs_idx_local = self.entity.find_named_dofs_idx_local(
+            self.dofs_name,
+            name_scope=self.entity.dofs_name,
+            preserve_order=True,
+        )
+        self._dofs_idx_local = torch.as_tensor(dofs_idx_local, dtype=gs.tc_int, device=self.device).contiguous()
+
+    def compute(self, envs_idx: slice | torch.Tensor | None = None) -> None:
+        if envs_idx is None:
+            envs_idx = slice(None)
+        values = sample_uniform(
+            self.friction_range[0],
+            self.friction_range[1],
+            (self._env.num_envs, len(self._dofs_idx_local)),
+            device=self.device,
+        )[envs_idx]
+        if hasattr(self.entity, "set_dofs_friction"):
+            self.entity.set_dofs_friction(values, dofs_idx_local=self._dofs_idx_local, envs_idx=envs_idx)
+            return
+        if hasattr(self.entity, "set_dofs_damping"):
+            self.entity.set_dofs_damping(values, dofs_idx_local=self._dofs_idx_local, envs_idx=envs_idx)
+            return
+        raise RuntimeError(f"Entity '{self.entity_name}' does not support DOF friction/damping randomization APIs.")
+
+
+@EVENT_TERM_REGISTRY.register()
+class ApplyIdentifiedDofFrictionloss(EventTerm):
+    """Apply fixed per-DOF ``frictionloss`` values (e.g. from sysid YAML) at startup."""
+
+    entity_name: str = "robot"
+    dof_names: tuple[str, ...] = ()
+    friction_values: tuple[float, ...] = ()
+
+    if TYPE_CHECKING:
+        entity: Entity
+
+    def __init__(self, env: EnvBase, options: EventTermOptions):
+        super().__init__(env=env, options=options)
+        self.entity: Entity = env.entities[self.entity_name]
+        if not self.dof_names or not self.friction_values or len(self.dof_names) != len(self.friction_values):
+            self._dofs_idx_local = torch.empty(0, dtype=gs.tc_int, device=self.device)
+            self._values = torch.empty(0, 0, dtype=gs.tc_float, device=self.device)
+            return
+        _, dofs_idx_local = self.entity.find_named_dofs_idx_local(
+            list(self.dof_names),
+            name_scope=self.entity.dofs_name,
+            preserve_order=True,
+        )
+        self._dofs_idx_local = torch.as_tensor(dofs_idx_local, dtype=gs.tc_int, device=self.device).contiguous()
+        row = torch.tensor(self.friction_values, dtype=gs.tc_float, device=self.device).view(1, -1)
+        self._values = row.expand(self._env.num_envs, -1).contiguous()
+
+    def compute(self, envs_idx: slice | torch.Tensor | None = None) -> None:
+        if envs_idx is None:
+            envs_idx = slice(None)
+        if self._values.numel() == 0 or not hasattr(self.entity, "set_dofs_frictionloss"):
+            return
+        vals = self._values[envs_idx]
+        self.entity.set_dofs_frictionloss(vals, dofs_idx_local=self._dofs_idx_local, envs_idx=envs_idx)
+
+
+@EVENT_TERM_REGISTRY.register()
+class RandomizeDofsFrictionLoss(EventTerm):
+    """Randomize selected DOF friction coefficients at reset/startup.
+
+    Genesis exposes articulated-joint friction as DOF ``frictionloss``.
+    """
+
+    entity_name: str = ""
+    dofs_name: str | list[str] = ""
+    friction_range: tuple[float, float] = (0.0, 0.05)
+
+    if TYPE_CHECKING:
+        entity: Entity
+
+    def __init__(self, env: EnvBase, options: EventTermOptions):
+        super().__init__(env=env, options=options)
+        self.entity: Entity = env.entities[self.entity_name]
+        _, dofs_idx_local = self.entity.find_named_dofs_idx_local(
+            self.dofs_name,
+            name_scope=self.entity.dofs_name,
+            preserve_order=True,
+        )
+        self._dofs_idx_local = torch.as_tensor(dofs_idx_local, dtype=gs.tc_int, device=self.device).contiguous()
+
+    def compute(self, envs_idx: slice | torch.Tensor | None = None) -> None:
+        if envs_idx is None:
+            envs_idx = slice(None)
+        values = sample_uniform(
+            self.friction_range[0],
+            self.friction_range[1],
+            (self._env.num_envs, len(self._dofs_idx_local)),
+            device=self.device,
+        )[envs_idx]
+        if not hasattr(self.entity, "set_dofs_frictionloss"):
+            raise RuntimeError(f"Entity '{self.entity_name}' does not support DOF frictionloss randomization APIs.")
+        self.entity.set_dofs_frictionloss(values, dofs_idx_local=self._dofs_idx_local, envs_idx=envs_idx)
+
+
 # ================== TERMINATIONS ==================
+
+
+@TERMINATION_TERM_REGISTRY.register()
+def obj_out_of_reach(
+    env: EnvBase,
+    *,
+    entity_name: str = "obj",
+    from_pos: tuple = (0.02, 0.0, 0.45),
+    threshold: float = 0.5,
+) -> torch.Tensor:
+    """Terminate if object falls out of hand (too far from initial position)."""
+    obj = env.entities[entity_name]
+    obj_pos = obj.get_pos()
+
+    pos = torch.tensor(from_pos, device=obj_pos.device, dtype=obj_pos.dtype).unsqueeze(0)
+    dist = torch.norm(obj_pos - pos, dim=-1)
+    return dist > threshold
 
 
 @TERMINATION_TERM_REGISTRY.register()

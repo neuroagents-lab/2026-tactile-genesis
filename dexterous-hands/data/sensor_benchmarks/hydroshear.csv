@@ -1,0 +1,8 @@
+source,num_envs,mean_ms,std_ms
+ours,256,59.593,1.120
+ours,512,60.054,1.850
+ours,1024,63.494,2.850
+ours,2048,69.310,3.101
+hydroshear,256,33.805,1.505
+hydroshear,512,57.042,1.787
+hydroshear,1024,103.736,1.593

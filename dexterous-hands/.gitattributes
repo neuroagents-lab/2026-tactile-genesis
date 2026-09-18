@@ -1,1 +1,4 @@
 *.pt filter=lfs diff=lfs merge=lfs -text
+
+# Unified patches use a single-space prefix for empty context lines.
+patches/**/*.patch whitespace=-blank-at-eol

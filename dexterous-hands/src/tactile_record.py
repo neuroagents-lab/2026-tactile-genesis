@@ -2,8 +2,8 @@
 
 ``main.py --mode=play --save_tactile`` builds a :class:`TactileEpisodeRecorder`,
 calls :meth:`TactileEpisodeRecorder.record` once per simulation step, and finally
-:meth:`TactileEpisodeRecorder.save`. The resulting .npz holds the per-step tactile
-field for offline analysis.
+:meth:`TactileEpisodeRecorder.save`. The resulting .npz is consumed by
+``scripts/animate_tactile.py`` to render an animation of the tactile field.
 
 For every ``tactile_*`` sensor on the env this captures, per step and for one env:
   - the world-frame probe positions (probes move with the hand), and

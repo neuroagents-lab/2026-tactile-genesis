@@ -2,15 +2,13 @@
 
 import argparse
 import os
-import shutil
-import sys
 
 import eden as en
 import genesis as gs
 import torch
 from eden.envs.wrappers.rsl_rl_env import RslRlVecEnvWrapper
-from tensordict import TensorDict
 
+from distill_manifest import now_iso, setup_wandb_resume, write_run_status
 from optimization import apply_params_to_config, run_evaluation, sample_hyperparams
 from registry import (
     build_run_name,
@@ -24,32 +22,22 @@ from registry import (
     save_video_from_runner,
 )
 
-# Exit code emitted when --resume hit a state_dict size mismatch and main.py has
-# wiped the log dir. babel/run_distill.sh watches for this and re-execs the same
-# command once; the retry finds no checkpoint and starts fresh from the teacher.
-STALE_CHECKPOINT_EXIT_CODE = 77
-
-
-def _wipe_stale_log_dir(log_dir: str) -> None:
-    """Remove a log dir whose latest checkpoint no longer matches the live model."""
-    if not log_dir or not os.path.isdir(log_dir):
-        return
-    try:
-        import wandb
-
-        if getattr(wandb, "run", None) is not None:
-            wandb.finish(exit_code=1, quiet=True)
-    except Exception:
-        pass
-    shutil.rmtree(log_dir)
-
 
 def train(config, args):
     """Train the policy."""
-    if getattr(args, "alg", "") == "distill":
-        assert args.checkpoint is not None, "Teacher checkpoint is required for distillation."
+    is_distill = "distill" in str(config.runner_options.class_name).lower()
+    if is_distill and not args.checkpoint:
+        raise ValueError("Teacher checkpoint is required for distillation.")
+    from experiment_runs import validate_run_contract
 
-    if not args.no_checkpoint_video:
+    from training_preferences import validate_training_objects
+
+    validate_training_objects(config)
+    validate_run_contract(config, args, en.log_dir)
+
+    controller = getattr(config.action_options, "dofs_pos_controller", None)
+    smooth_teacher = controller is not None and controller.name == "smooth_pd_controller"
+    if not args.no_checkpoint_video and not smooth_teacher:
         patch_on_policy_runner_to_save_video()
 
     # Resume support: with --resume, load the latest checkpoint already present
@@ -66,6 +54,34 @@ def train(config, args):
         else:
             print("--resume set but no prior checkpoint found in log dir; starting fresh.")
 
+    # Pin the W&B run id so a resumed job continues the same W&B run.
+    wandb_run_id = None
+    if getattr(config.runner_options, "logger", "") == "wandb":
+        wandb_run_id = setup_wandb_resume(en.log_dir, resuming=resume_checkpoint is not None)
+
+    write_run_status(
+        en.log_dir,
+        status="running",
+        task=getattr(args, "task", ""),
+        robot=getattr(args, "robot", ""),
+        sensors=getattr(args, "sensors", "none"),
+        tactile_imperfection=getattr(args, "tactile_imperfection", None)
+        or ("strong" if getattr(args, "sensors", "").endswith("/noisy") else "clean"),
+        seed=config.runner_options.seed,
+        model=getattr(args, "model", None),
+        tactile_encoder=getattr(args, "tactile_encoder", None),
+        teacher_checkpoint=args.checkpoint if is_distill else None,
+        max_iterations=config.runner_options.max_iterations,
+        wandb_run_id=wandb_run_id,
+        wandb_project=getattr(config.runner_options, "wandb_project", None),
+        started=now_iso(),
+    )
+
+    controller = getattr(config.action_options, "dofs_pos_controller", None)
+    if controller is not None and controller.name == "smooth_pd_controller":
+        from eden.utils.random import set_random_seed
+
+        set_random_seed(config.runner_options.seed)
     config.env_options.background_color = (1.0, 1.0, 1.0)
     env = RslRlVecEnvWrapper.from_config(config, show_viewer=args.show_viewer)
     # Eden replay config (``--full_config``); keep separate from W&B ``config.yaml`` in the log dir.
@@ -78,23 +94,24 @@ def train(config, args):
             args.critic_checkpoint,
             load_actor_distribution=getattr(args, "stage", None) != 3,
         )
-    except RuntimeError as exc:
-        # A state_dict size mismatch under --resume means the saved checkpoint's
-        # architecture has drifted from what the live config builds. We can't
-        # patch the weights across that drift, so wipe the log dir and let the
-        # wrapper re-exec for a fresh start. Only auto-discovered resume
-        # checkpoints are eligible; explicit --actor_checkpoint / --critic
-        # / --checkpoint mismatches re-raise as before.
-        if resume_checkpoint is not None and "size mismatch" in str(exc):
-            print(f"[STALE_CHECKPOINT] Shape mismatch loading resume checkpoint:\n  {resume_checkpoint}")
-            print(f"[STALE_CHECKPOINT] {exc}")
-            print(f"[STALE_CHECKPOINT] Wiping log dir: {en.log_dir}")
-            _wipe_stale_log_dir(en.log_dir)
-            print(f"[STALE_CHECKPOINT] Exiting {STALE_CHECKPOINT_EXIT_CODE} for wrapper to re-exec fresh.")
-            sys.exit(STALE_CHECKPOINT_EXIT_CODE)
+    except (RuntimeError, ValueError) as exc:
+        if resume_checkpoint is not None:
+            raise RuntimeError(
+                f"Cannot resume {resume_checkpoint}; checkpoints and logs have been preserved. "
+                "Use the original configuration or choose a new run name."
+            ) from exc
         raise
     if (checkpoint_arg or args.actor_checkpoint or args.critic_checkpoint) and not args.no_loaded_video:
-        save_video_from_runner(config, runner, f"{en.log_dir}/loaded_policy.mp4", seconds=args.record_seconds)
+        save_video_from_runner(
+            config, runner, f"{en.log_dir}/loaded_policy.mp4", seconds=args.record_seconds,
+            num_envs=len(config.scene_options.obj.grouped_entities or [config.scene_options.obj]),
+        )
+    if getattr(runner, "smooth_teacher_contract", None) is not None:
+        from teacher_evaluation import attach_training_evaluation
+
+        attach_training_evaluation(
+            runner, config, en.log_dir, args.task, args.robot, record_video=not args.no_checkpoint_video
+        )
     runner.add_git_repo_to_log(__file__)
 
     # `learn` runs `current_learning_iteration + num_learning_iterations` total,
@@ -107,12 +124,19 @@ def train(config, args):
         print(
             f"\nStarting training: {remaining} iterations ({runner.current_learning_iteration} -> {max_iterations})..."
         )
-        runner.learn(num_learning_iterations=remaining, init_at_random_ep_len=True)
+        runner.learn(num_learning_iterations=remaining, init_at_random_ep_len=not args.sequential_episodes)
 
     print("\nTraining complete!")
     print(f"Logs saved to: {en.log_dir}")
 
-    if args.no_checkpoint_video:
+    write_run_status(
+        en.log_dir,
+        status="completed",
+        last_iteration=runner.current_learning_iteration,
+        finished=now_iso(),
+    )
+
+    if args.no_checkpoint_video or smooth_teacher:
         return
     args.checkpoint = f"{en.log_dir}/model_{max_iterations - 1}.pt"
     play_config = get_task_config_from_args(args, upload_logs=False)
@@ -130,6 +154,7 @@ def play(config, args):
         seconds=args.record_seconds,
         video_path=args.video_output,
         tactile_npz_path=tactile_npz_path,
+        num_envs=args.num_eval_envs,
     )
 
 
@@ -153,7 +178,7 @@ def rollout_benchmark(config, args):
         print(f"\n=== num_envs = {n_envs} ===")
         cfg = copy.deepcopy(config)
         cfg.env_options._locked = False
-        cfg.env_options.num_eval_envs = n_envs
+        cfg.env_options.num_envs = n_envs
 
         env = RslRlVecEnvWrapper.from_config(cfg, show_viewer=False, eval_mode=True)
         runner = make_runner(env, args.checkpoint, args.actor_checkpoint, args.critic_checkpoint)
@@ -190,10 +215,7 @@ def rollout_benchmark(config, args):
             f"  fastest-{k}: mean = {mean_ms:.3f}  std = {std_ms:.3f}  median = {median_ms:.3f}  "
             f"p95 = {p95_ms:.3f}  min = {min_ms:.3f}  max = {max_ms:.3f}"
         )
-        print(
-            f"  (full {steps} steps: max = {full_max_ms:.3f} at step {full_argmax_step}, "
-            f"wall {wall_ms:.1f} ms)"
-        )
+        print(f"  (full {steps} steps: max = {full_max_ms:.3f} at step {full_argmax_step}, wall {wall_ms:.1f} ms)")
         results.append(
             dict(
                 n_envs=n_envs,
@@ -230,7 +252,18 @@ def optimize(config, args):
     """Run Optuna hyperparameter optimization over reward weights and PPO policy/algorithm."""
     import optuna
 
+    from optimization import resolve_storage
+
     hyperparam_ranges = get_hyperparam_ranges(config.runner_options.experiment_name)
+    storage = resolve_storage(args.opt_storage)
+
+    # Workers sharing a study must not share a sampler seed: TPE's startup phase draws from the
+    # sampler's own RNG, so identically seeded workers propose the same configs. A single local
+    # run keeps the config seed and stays reproducible.
+    sampler_seed = config.runner_options.seed
+    if args.opt_storage:
+        slurm_id = os.environ.get("SLURM_JOB_ID")
+        sampler_seed = int(slurm_id) % (2**31) if slurm_id else None
 
     MIN_STARTUP_TRIALS = 10
     n_trials = args.opt_trials
@@ -239,13 +272,10 @@ def optimize(config, args):
 
     study = optuna.create_study(
         study_name=args.study_name,
-        sampler=optuna.samplers.TPESampler(
-            n_startup_trials=min(MIN_STARTUP_TRIALS, n_trials),
-            seed=config.runner_options.seed,
-        ),
+        sampler=optuna.samplers.TPESampler(n_startup_trials=MIN_STARTUP_TRIALS, seed=sampler_seed),
         pruner=optuna.pruners.NopPruner(),
-        storage=args.opt_storage,
-        load_if_exists=bool(args.opt_storage),
+        storage=storage,
+        load_if_exists=bool(storage),
         direction="maximize",
     )
 
@@ -271,7 +301,7 @@ def optimize(config, args):
 
         # Evaluate
         trial_config.env_options._locked = False
-        trial_config.env_options.num_eval_envs = n_eval_episodes
+        trial_config.env_options.num_envs = n_eval_episodes
         return run_evaluation(trial_config, runner, n_eval_episodes, gs.device, args.opt_save_video)
 
     study.optimize(objective, n_trials=n_trials)
@@ -289,151 +319,13 @@ def optimize(config, args):
     return study
 
 
-def deploy(config, args):
-    if args.robot != "xhand1":
-        raise ValueError("Deploy mode is only supported for XHand1 robot.")
-
-    sensor_type = args.sensors.split("/")[-1]
-    if sensor_type not in {"", "none", "bool", "agg_bool", "agg_force"}:
-        raise ValueError("Deploy mode requires --sensors to be 'none', 'bool', 'agg_bool', or 'agg_force'.")
-
-    from eden.envs.base import RLEnvBase
-
-    from deploy import RoboTeraXHandTactileDeployment
-
-    config.env_options.num_eval_envs = 1
-    config.env_options.background_color = (1.0, 1.0, 1.0)
-    config.reward_options = None
-    config.metric_options = None
-    config.termination_options = None
-
-    # Build the env in two stages (mirrors RslRlVecEnvWrapper.from_config) so the
-    # tactile recorder can call scene.start_recording() before the scene is built
-    # (start_recording is @assert_unbuilt).
-    base_env = RLEnvBase.from_config(config, show_viewer=args.show_viewer, eval_mode=True)
-
-    recorder = None
-    sim_sensor_names: dict[int, str] = {}
-    if args.record_tactile:
-        from tactile_compare import (
-            FINGER_NAMES,
-            TACTILE_PLOT_CHANNELS,
-            TactileComparisonRecorder,
-            finger_indices,
-            fingertip_link_order,
-            read_real_tactile,
-            read_sim_tactile,
-            resolve_sim_sensor_names,
-            start_tactile_plot,
-        )
-
-        plot_channels = TACTILE_PLOT_CHANNELS.get(sensor_type)
-        if plot_channels is None:
-            raise ValueError(
-                f"--record_tactile not supported for sensor type {sensor_type!r}; "
-                f"known types: {sorted(TACTILE_PLOT_CHANNELS)}."
-            )
-        sim_sensor_names = resolve_sim_sensor_names(
-            base_env,
-            fingertip_links=fingertip_link_order(config.scene_options.robot),
-            sensor_type=sensor_type,
-        )
-        if not sim_sensor_names:
-            tactile_keys = sorted(k for k in getattr(base_env, "sensors", {}) if k.startswith("tactile_"))
-            print(
-                f"[tactile] no {sensor_type!r} fingertip sim sensors found; recording real hand only "
-                f"(sim columns -> nan). tactile_* sensors in env: {tactile_keys or 'none'}"
-            )
-        if args.tactile_fingers:
-            display_fingers = finger_indices(args.tactile_fingers)
-        else:
-            # The real hand reports all five fingers; sim adds whichever links are sensored.
-            display_fingers = sorted(set(range(len(FINGER_NAMES))) | set(sim_sensor_names))
-        recorder = TactileComparisonRecorder(
-            en.log_dir, display_fingers=display_fingers, channels=plot_channels
-        )
-        start_tactile_plot(
-            base_env.scene,
-            recorder,
-            title=f"xhand1 deploy: real vs sim tactile ({sensor_type})",
-            history_length=args.tactile_history,
-        )
-
-    base_env.build()
-    env = RslRlVecEnvWrapper(base_env, options=config.runner_options)
-    runner = make_runner(env, args.checkpoint, args.actor_checkpoint, args.critic_checkpoint)
-    policy = runner.get_inference_policy(device=gs.device)
-
-    if hasattr(runner.alg, "actor"):
-        runner.alg.actor.reset()
-    if hasattr(runner.alg, "student"):
-        runner.alg.student.reset()
-
-    deployment = RoboTeraXHandTactileDeployment(
-        env.unwrapped,
-        RoboTeraXHandTactileDeployment.configure(
-            entity_name="robot",
-            tactile_sensor_type=sensor_type,
-            tactile_bool_threshold=args.deploy_bool_threshold,
-        ),
-    )
-
-    obs = None
-    try:
-        deployment.connect()
-        sim_obs, _ = env.reset()
-        deploy_obs_dict = deployment.reset()
-        deploy_obs = TensorDict(deploy_obs_dict, batch_size=[env.num_envs])
-        print("SIM OBS", sim_obs)
-        print("DEPLOYMENT OBS", deploy_obs)
-        obs = sim_obs if args.deploy_sim_obs else deploy_obs
-        num_steps = int(args.record_seconds / env.dt)
-        print(f"Deploying for {args.record_seconds} seconds ({num_steps} steps)")
-
-        with torch.no_grad():
-            for i in range(num_steps):
-                print(f"--- STEP {i} ---")
-                if args.stochastic:
-                    action = policy(obs, stochastic_output=True)
-                else:
-                    action = policy(obs)
-                # print("ACTION", action)
-                sim_obs, *_ = env.step(action)
-                deploy_obs_dict = deployment.step(action)
-                deploy_obs = TensorDict(deploy_obs_dict, batch_size=[env.num_envs])
-                print(f"SIM PROPRIO\n{sim_obs['proprio']}\nDEPLOYMENT PROPRIO\n{deploy_obs['proprio']}")
-                obs = sim_obs if args.deploy_sim_obs else deploy_obs
-
-                if recorder is not None:
-                    try:
-                        sim_tac = read_sim_tactile(
-                            base_env, sim_sensor_names, device=gs.device, sensor_type=sensor_type
-                        )
-                        real_tac = read_real_tactile(
-                            deployment.state,
-                            sensor_type=sensor_type,
-                            threshold=args.deploy_bool_threshold,
-                        )
-                        recorder.record(t=i * env.dt, sim=sim_tac, real=real_tac)
-                    except Exception as exc:  # noqa: BLE001 - keep the deploy loop alive.
-                        print(f"[tactile] recording disabled after error: {type(exc).__name__}: {exc}")
-                        recorder.close()
-                        recorder = None
-    finally:
-        if recorder is not None:
-            recorder.close()
-            print(f"Tactile CSV saved to {recorder.csv_path}")
-        deployment.close()
-        env.close()
-
-
 def main():
     parser = get_argparser(description="Train or evaluate RL agents for dexterous manipulation tasks.")
     parser.add_argument(
         "--mode",
         type=str,
         default="train",
-        help="Mode to run: train, play/inference, optimize, deploy, or rollout-benchmark",
+        help="Mode to run: train, play/inference, optimize, or rollout-benchmark",
     )
     parser.add_argument("--show_viewer", action="store_true", help="Show the viewer during run")
     # Training (mode=train)
@@ -442,6 +334,11 @@ def main():
         "--resume",
         action="store_true",
         help="Resume training from the latest checkpoint in the (fixed) log dir, if one exists.",
+    )
+    parser.add_argument(
+        "--sequential_episodes",
+        action="store_true",
+        help="Start every environment at episode step 0 instead of rsl_rl's random episode phases.",
     )
     parser.add_argument(
         "--no_loaded_video",
@@ -462,35 +359,10 @@ def main():
     parser.add_argument(
         "--save_tactile",
         action="store_true",
-        help="Save per-step tactile sensor readings of the play episode to an .npz.",
+        help="Save per-step tactile sensor readings of the play episode to an .npz "
+        "(animate with scripts/animate_tactile.py).",
     )
     parser.add_argument("--tactile_output", type=str, default=None, help=argparse.SUPPRESS)
-    # Deploy (mode=deploy)
-    parser.add_argument(
-        "--deploy_bool_threshold",
-        type=float,
-        default=100.0,
-        help="Magnitude threshold for deploy bool tactile mode (||calc_pressure|| > threshold).",
-    )
-    parser.add_argument(
-        "--deploy_sim_obs",
-        action="store_true",
-        help="Use sim observations during deploy while still stepping and printing deployment observations.",
-    )
-    parser.add_argument("--stochastic", action="store_true", help="Use stochastic actions during deployment.")
-    parser.add_argument(
-        "--record_tactile",
-        action="store_true",
-        help="Record + live-plot real-vs-sim fingertip tactile during deploy; saves a CSV to the log dir.",
-    )
-    parser.add_argument("--tactile_history", type=int, default=500, help="Live tactile plot history length.")
-    parser.add_argument(
-        "--tactile_fingers",
-        nargs="+",
-        choices=["thumb", "index", "mid", "ring", "pinky"],
-        default=None,
-        help="Which fingertips to plot (default: all fingers with data). CSV still records all.",
-    )
     # Hyperparameter optimization (mode=optimize)
     parser.add_argument("--study_name", type=str, default="", help="The study name")
     parser.add_argument("--opt_save_video", action="store_true", help="Save videos of evaluations")
@@ -508,6 +380,9 @@ def main():
         help="num_envs values to sweep over for rollout-benchmark mode.",
     )
     args = parser.parse_args()
+    from training_preferences import apply_training_preferences
+
+    apply_training_preferences(args)
 
     run_name = build_run_name(
         run_name=args.run_name,
@@ -517,11 +392,19 @@ def main():
         config=args.config,
     )
 
+    if args.mode == "train":
+        from experiment_runs import cli_run_identity
+
+        level = getattr(args, "tactile_imperfection", None) or (
+            "strong" if getattr(args, "sensors", "").endswith("/noisy") else "clean"
+        )
+        run_name += f"-{level}-" + cli_run_identity(args)
+
     # Initialize Eden
     en.init(
         backend=gs.gpu if not args.cpu else gs.cpu,
         log_root_path=f"logs/{run_name}/{args.mode}",
-        performance_mode=args.mode not in {"play", "deploy"},  # Disable performance mode for viewer/video modes
+        performance_mode=args.mode not in {"play"},  # Disable performance mode for viewer/video modes
     )
     # Training uses a fixed (timestamp-free) log dir so a preempted job that is
     # resubmitted with --resume writes to the same place and finds its
@@ -538,9 +421,9 @@ def main():
     config = get_task_config_from_args(args, run_name=run_name, upload_logs=args.mode == "train")
 
     if args.load_best_hyperparams:
-        from optimization import apply_params_to_config, optuna
+        from optimization import apply_params_to_config, optuna, resolve_storage
 
-        study = optuna.load_study(study_name=args.study_name, storage=args.opt_storage)
+        study = optuna.load_study(study_name=args.study_name, storage=resolve_storage(args.opt_storage))
         config = apply_params_to_config(study.best_params, config)
 
     if args.mode == "train":
@@ -549,8 +432,6 @@ def main():
         play(config, args)
     elif args.mode in ["optimize", "opt"]:
         optimize(config, args)
-    elif args.mode == "deploy":
-        deploy(config, args)
     elif args.mode == "rollout-benchmark":
         rollout_benchmark(config, args)
     else:

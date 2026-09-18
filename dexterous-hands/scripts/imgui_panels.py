@@ -35,8 +35,8 @@ def get_dof_info(entity: Any) -> tuple[list[str], np.ndarray, np.ndarray]:
             continue
         for i in range(joint.n_dofs):
             names.append(joint.name if joint.n_dofs == 1 else f"{joint.name}[{i}]")
-            lo = float(joint.dofs_limit[i, 0])
-            hi = float(joint.dofs_limit[i, 1])
+            lo = float(joint.desc.dofs_limit[i, 0])
+            hi = float(joint.desc.dofs_limit[i, 1])
             lower.append(lo if np.isfinite(lo) else -np.pi)
             upper.append(hi if np.isfinite(hi) else np.pi)
     return names, np.asarray(lower, dtype=np.float64), np.asarray(upper, dtype=np.float64)

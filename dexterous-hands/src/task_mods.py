@@ -13,7 +13,7 @@ from eden.tasks.registry import TaskMod
 from eden.utils.configs import EdenRLConfig
 
 import entities.robots  # noqa: F401  -- populates ROBOT_REGISTRY for RobotLiteral below
-from entities.objects import OBJECTS_4CM_16, DexCube
+from entities.objects import OBJECT_SET_MANIFESTS, OBJECTS_4CM_16, OBJECTS_8CM_16, OBJECTS_10CM_16, DexCube, load_manifest_object_set
 from model_config import GROUP_ENCODER_CFGS, TACTILE_ENCODER_CFGS
 from models import (
     RslRlActorPreEncodeMLPOptions,
@@ -25,9 +25,16 @@ from models import (
     RslRlTactilePreEncodeMLPOptions,
     RslRlTactilePreEncodeRNNOptions,
 )
+from models.tactile_pre_encode import CANVAS_LAYOUT_KINDS, PER_SENSOR_LAYOUT_KINDS
 from registry import ROBOT_REGISTRY
-from shared_terms import DECIMATION, UpdateCurriculumWeights, frozen_link_names
-from tactile_sensors import TACTILE_SENSORS, spec_for_sensor_name
+from shared_terms import DECIMATION, UpdateCurriculumWeights
+from tactile_sensors import (
+    TACTILE_SENSORS,
+    TactileSensorOptions,
+    imperfection_params,
+    probe_imperfection_params,
+    spec_for_sensor_name,
+)
 
 # Build the CLI Literal choices from whatever is currently registered in
 # `ROBOT_REGISTRY` rather than hard-coding a list, so adding a new
@@ -44,135 +51,46 @@ def _log_info(message: str) -> None:
         print(message)
 
 
-_ROBOT_DOF_PARAM_TO_ATTR = {
-    "stiffness": "default_dofs_stiffness",
-    "kp": "default_dofs_kp",
-    "kd": "default_dofs_kd",
-    "damping": "default_dofs_damping",
-    "armature": "default_dofs_armature",
-}
+def set_base_condition(robot_options: RobotOptions, *, fixed: bool) -> None:
+    """Fix or float the robot's base, refusing the combination Genesis cannot express.
 
-_ACTION_MODIFIER_PARAM_TO_FIELDS = {
-    "deadband_epsilon": ("deadband", {"deadband_epsilon"}),
-    "gear_backlash": ("gear_backlash", {"backlash"}),
-    "gear_reversal_threshold": ("gear_backlash", {"reversal_threshold"}),
-    "gear_takeup_rate": ("gear_backlash", {"takeup_rate"}),
-    "gear_initial_side": ("gear_backlash", {"initial_side"}),
-    "torque_kick": ("constant_torque_kick", {"torque_kick"}),
-    "activation_epsilon": ("constant_torque_kick", {"activation_epsilon"}),
-    "motor_strength": ("motor_strength", {"motor_strength"}),
-}
+    Genesis reads a link's fixed/free state out of the model file and exposes no override on
+    ``gs.morphs.MJCF``, so an MJCF hand is floating only if its own root body carries a free
+    joint. Neither the Sharpa nor the Wuji model declares one, and a wrapper model that welds
+    the hand under a free joint via MuJoCo's ``<attach>`` does not help: Genesis compiles with
+    ``mujoco.MjModel.from_xml_string``, which has no base directory to resolve the submodel
+    reference against. Floating one of these hands therefore means committing a copy of the
+    vendor's file with a ``<freejoint/>`` added.
 
-
-def _as_float_list(values: Any) -> list[float]:
-    return [float(x) for x in np.asarray(values, dtype=np.float64).reshape(-1)]
-
-
-def _controller_dof_names(controller: Any) -> tuple[str, ...] | None:
-    dofs_name = getattr(controller, "dofs_name", None)
-    if not dofs_name or dofs_name == "*":
-        return None
-    if isinstance(dofs_name, str):
-        return None if "*" in dofs_name else (dofs_name,)
-    names = tuple(str(name) for name in dofs_name)
-    return None if "*" in names else names
-
-
-def _filter_param_values_to_controller_dofs(
-    property_name: str,
-    dof_names: Any,
-    values: list[float],
-    controller_dof_names: tuple[str, ...] | None,
-) -> list[float] | None:
-    source_dof_names = tuple(str(name) for name in dof_names)
-    if source_dof_names and len(source_dof_names) != len(values):
-        _log_info(f"RobotHandMod: skipping action modifier {property_name!r} with mismatched dof/value lengths")
-        return None
-
-    if controller_dof_names is None:
-        return values
-    if len(values) == 1:
-        return values
-
-    if source_dof_names:
-        values_by_dof = dict(zip(source_dof_names, values, strict=True))
-        missing_dofs = [name for name in controller_dof_names if name not in values_by_dof]
-        if missing_dofs:
-            _log_info(
-                f"RobotHandMod: skipping action modifier {property_name!r}; "
-                f"calibration is missing controller DOFs {missing_dofs!r}"
+    Without that copy, asking for a floating MJCF hand would leave it silently welded to the world
+    -- the request looks honored and the physics is wrong -- so raise instead. The check reads the
+    file rather than trusting the extension, because ``*_floating.xml`` copies of the Sharpa and
+    Wuji models now exist and do declare one. A URDF hand honors ``is_fixed_base`` on its own.
+    """
+    if not fixed and str(robot_options.file).endswith(".xml"):
+        try:
+            declares_freejoint = "<freejoint" in Path(robot_options.file).read_text()
+        except OSError:
+            declares_freejoint = False
+        if not declares_freejoint:
+            raise ValueError(
+                f"{type(robot_options).__name__} is loaded from MJCF ({robot_options.file}), whose root body "
+                "declares no free joint, so Genesis will build it welded to the world whatever "
+                "`is_fixed_base` says. This task needs a floating base: commit a copy of the model with a "
+                "`<freejoint/>` on its root body and point the robot's `file` at it."
             )
-            return None
-        return [values_by_dof[name] for name in controller_dof_names]
-
-    if len(values) == len(controller_dof_names):
-        return values
-
-    _log_info(
-        f"RobotHandMod: skipping action modifier {property_name!r}; "
-        f"value length {len(values)} does not match controller DOF count {len(controller_dof_names)}"
-    )
-    return None
-
-
-def _apply_identified_action_modifier_params(
-    config: EdenRLConfig,
-    cal: Any,
-    *,
-    action_term_name: str = "dofs_pos_controller",
-) -> None:
-    controller = getattr(getattr(config, "action_options", None), action_term_name, None)
-    modifier = getattr(controller, "modifier", None)
-    if controller is None or modifier is None or not hasattr(modifier, "modifiers"):
-        return
-
-    controller_dof_names = _controller_dof_names(controller)
-    updates_by_modifier: dict[str, dict[str, list[float] | float]] = {}
-    for param in cal:
-        field_map = _ACTION_MODIFIER_PARAM_TO_FIELDS.get(param.property)
-        if field_map is None:
-            continue
-        modifier_name, field_names = field_map
-        values = _as_float_list(param.value)
-        if not values:
-            continue
-        values = _filter_param_values_to_controller_dofs(
-            param.property,
-            param.dof_names,
-            values,
-            controller_dof_names,
-        )
-        if values is None:
-            continue
-        modifier_updates = updates_by_modifier.setdefault(modifier_name, {})
-        for field_name in field_names:
-            modifier_updates[field_name] = values
-
-    if not updates_by_modifier:
-        return
-
-    updated_modifiers = []
-    modified = False
-    for mod in modifier.modifiers:
-        mod_updates = updates_by_modifier.get(mod.name)
-        if mod_updates:
-            updated_modifiers.append(mod.model_copy(update=mod_updates))
-            modified = True
-        else:
-            updated_modifiers.append(mod)
-
-    if modified:
-        controller_updates = modifier.model_copy(update={"modifiers": updated_modifiers})
-        setattr(config.action_options, action_term_name, controller.model_copy(update={"modifier": controller_updates}))
+    robot_options.is_fixed_base = fixed
 
 
 class RobotHandMod(TaskMod):
+    supported_robots = ("wuji", "allegro", "sharpa")
+
     def __init__(
         self,
         robot: Annotated[
             RobotLiteral,
             "The robot to use for the task.",
-        ] = "xhand1",
+        ] = "sharpa",
         *,
         entity_name: str = "robot",
         action_term_name: str = "dofs_pos_controller",
@@ -188,43 +106,15 @@ class RobotHandMod(TaskMod):
         return robot_instance
 
     def apply(self, config: EdenRLConfig) -> EdenRLConfig:
-        from eden.extensions.sysid import ParameterSet
-
-        robot_cls = ROBOT_REGISTRY.get(self.robot)
-        robot_instance = robot_cls()
-        cal_path = getattr(robot_instance.metadata, "calibration_params", None)
-        cal = None
-
-        if cal_path:
-            path = Path(cal_path)
-            if not path.is_file():
-                _log_info(f"RobotHandMod: calibration_params file not found, skipping: {path}")
-            else:
-                try:
-                    cal = ParameterSet.load_yaml(path)
-                except Exception as exc:
-                    _log_info(f"RobotHandMod: failed to load calibration YAML {path}: {exc}")
-                    cal = None
-                else:
-                    updates: dict[str, Any] = {}
-                    for p in cal:
-                        attr = _ROBOT_DOF_PARAM_TO_ATTR.get(p.property)
-                        if attr is None or not hasattr(robot_instance, attr):
-                            continue
-                        cur = getattr(robot_instance, attr)
-                        if not isinstance(cur, dict):
-                            continue
-                        merged = dict(cur)
-                        arr = _as_float_list(p.value)
-                        for name, v in zip(p.dof_names, arr, strict=True):
-                            merged[str(name)] = float(v)
-                        updates[attr] = merged
-                    if updates:
-                        robot_instance = robot_instance.model_copy(update=updates)
-
+        if self.robot not in ("wuji", "allegro", "sharpa"):
+            raise ValueError(
+                f"{self.robot} is available for asset inspection only; use scripts/view_hand.py. "
+                "Task-supported hands: wuji, allegro, sharpa."
+            )
+        if self.robot not in self.supported_robots:
+            raise ValueError(f"{type(self).__name__} supports {self.supported_robots}, not {self.robot}")
+        robot_instance = ROBOT_REGISTRY.get(self.robot)()
         robot_instance = self._configure_robot_and_actions(config, robot_instance)
-        if cal is not None:
-            _apply_identified_action_modifier_params(config, cal, action_term_name=self._action_term_name)
         setattr(config.scene_options, self._entity_name, robot_instance)
 
         return config
@@ -252,22 +142,42 @@ def _track_link_sensor_args(
     return {"track_link_idx": track_link}, []
 
 
+class NoTactileDebugDrawMod(TaskMod):
+    """Turn off debug drawing on the probe tactile sensors.
+
+    ``TactileSensorsMod`` sets ``draw_debug=True`` for every probe sensor, which is millions
+    of debug primitives per step across 11 sensors and thousands of envs. Wherever there is a
+    real GL context to draw into, that hangs the run before the first iteration. Apply after
+    ``TactileSensorsMod``, which creates the sensors.
+    """
+
+    def apply(self, config: EdenRLConfig) -> EdenRLConfig:
+        for name in config.sensors_options.model_dump():
+            if name.startswith("tactile_"):
+                sensor = getattr(config.sensors_options, name).sensor
+                if hasattr(sensor, "draw_debug"):
+                    sensor.draw_debug = False
+        return config
+
+
 class RobotHandWithPrivSensorsMod(RobotHandMod):
     def __init__(
         self,
         robot: Annotated[
             RobotLiteral,
             "The robot to use for the task.",
-        ] = "xhand1",
+        ] = "sharpa",
         *,
         entity_name: str = "robot",
         action_term_name: str = "dofs_pos_controller",
         priv_sensor_cfg_name: str = "fingertips",
+        add_shape_sensors: bool = False,
         track_link_idx: str | tuple[int, ...] | tuple[str, ...] = "obj",
         name: str = "",
     ) -> None:
         super().__init__(robot=robot, entity_name=entity_name, action_term_name=action_term_name, name=name)
         self._priv_sensor_cfg_name = priv_sensor_cfg_name
+        self._add_shape_sensors = add_shape_sensors
         self._track_link_idx = track_link_idx
 
     def apply(self, config: EdenRLConfig) -> EdenRLConfig:
@@ -305,6 +215,32 @@ class RobotHandWithPrivSensorsMod(RobotHandMod):
                     attach_link_name=link_name,
                 ),
             )
+        if self._add_shape_sensors:
+            metadata = getattr(config.scene_options, self._entity_name).metadata
+            link_names = [
+                metadata.palm_link,
+                *(
+                    link_name
+                    for link_name in metadata.finger_links
+                    if "sensor" not in link_name and "palm_link" not in link_name
+                ),
+            ]
+            for link_name in dict.fromkeys(link_names):
+                setattr(
+                    config.sensors_options,
+                    "priv_shape_distance_" + link_name,
+                    SensorOptions(
+                        sensor=gs.sensors.SurfaceDistanceProbe(
+                            probe_local_pos=((0.0, 0.0, 0.0),),
+                            probe_radius=0.5,
+                            draw_debug=False,
+                            **track_idx_kwargs,
+                        ),
+                        attach_entity_name=self._entity_name,
+                        attach_link_name=link_name,
+                        track_link_names=track_link_names,
+                    ),
+                )
         return config
 
 
@@ -337,8 +273,17 @@ class ManipulationObjectMod(TaskMod):
     def __init__(
         self,
         obj: Annotated[
-            Literal["cube", "primitives", "objaverse"],
-            "Object: cube (default), primitives, or objaverse.",
+            Literal[
+                "cube",
+                "primitives",
+                "primitives_large",
+                "primitives_xl",
+                "objaverse_16",
+                "objaverse_128",
+                "objaverse_stress_512",
+                "ycb_21",
+            ],
+            "Object: cube, primitives, or a named mesh corpus.",
         ] = "cube",
         *,
         primitives: list[Any] | None = None,
@@ -354,17 +299,18 @@ class ManipulationObjectMod(TaskMod):
             self.with_prefix(name)
 
     def apply(self, config: EdenRLConfig) -> EdenRLConfig:
-        if self.obj == "primitives":
+        if self.obj in ("primitives", "primitives_large", "primitives_xl"):
+            scaled = {"primitives": self._primitives, "primitives_large": OBJECTS_8CM_16, "primitives_xl": OBJECTS_10CM_16}
             entity_options = GroupedEntityOptions(
-                grouped_entities=self._primitives,
+                grouped_entities=scaled[self.obj],
                 surface=gs.surfaces.Default(
                     diffuse_texture=gs.textures.ColorTexture(
                         color=(1.0, 0.3, 0.2, 1.0),
                     )
                 ),
             )
-        elif self.obj == "objaverse":
-            raise NotImplementedError("Objaverse objects not implemented yet")
+        elif self.obj in OBJECT_SET_MANIFESTS:
+            entity_options = GroupedEntityOptions(grouped_entities=load_manifest_object_set(self.obj))
         else:
             entity_options = DexCube()
         setattr(config.scene_options, self._entity_name, entity_options)
@@ -394,18 +340,30 @@ class TactileSensorsMod(TaskMod):
             'Sensor placement/type[/noisy], e.g. "low-tips/bool" or "low-tips/bool/noisy". '
             "The trailing /noisy flag enables the sensor type's realistic noise model.",
         ] = "none",
+        tactile_imperfection: Annotated[
+            Literal["clean", "mild", "strong"] | None,
+            "Tactile imperfection profile; omitted means clean (/noisy is a deprecated strong alias).",
+        ] = None,
         temporal_reduction: Annotated[
             Literal["median", "none", "last"],
             "How to reduce the within-step substep history (DECIMATION=5) of every tactile "
             "sensor before the obs hits the encoder. 'none' (default) keeps all substeps as "
             "extra features per probe; 'median'/'last' collapse the substep axis.",
         ] = "none",
+        tactile_sample_points: Annotated[
+            int,
+            "Override n_sample_points for the point-cloud sensor types (elastomer, proximity). "
+            "0 keeps the value in conf/sensor/tactile_params.yaml. This sets how finely the "
+            "contact surface is sampled inside the sensor, not what the policy observes.",
+        ] = 0,
         *,
         track_link_idx: str | tuple[int, ...] = "obj",
         name: str = "",
     ) -> None:
         self.sensors = sensors
+        self.tactile_imperfection = tactile_imperfection
         self.temporal_reduction = temporal_reduction
+        self.tactile_sample_points = tactile_sample_points
         self._track_link_idx = track_link_idx
         if name:
             self.with_prefix(name)
@@ -415,7 +373,7 @@ class TactileSensorsMod(TaskMod):
         """Parse ``placement/sensor_type[/noisy]`` into its components.
 
         The optional trailing ``/noisy`` segment turns on the sensor type's
-        realistic noise model (see ``TactileSensorSpec.noise_params``).
+        realistic noise model (see ``TactileSensorSpec.imperfections``).
         """
         parts = sensors.split("/")
         if len(parts) > 3:
@@ -438,7 +396,6 @@ class TactileSensorsMod(TaskMod):
                 placement_type,
                 sensor_type,
                 noisy=noisy,
-                frozen_dofs=self._frozen_dofs(config),
             )
             for key, value in sensors_dict.items():
                 setattr(config.sensors_options, key, value)
@@ -451,60 +408,46 @@ class TactileSensorsMod(TaskMod):
                 del config.observation_options.tactile_sensors
         return config
 
-    @staticmethod
-    def _frozen_dofs(config: EdenRLConfig) -> tuple[str, ...]:
-        """Frozen DOF names from a partial frozen hand controller, if any.
-
-        Scans the action terms for a ``frozen_dofs`` field (set by
-        ``PartialFrozenExplicitPDController``); returns ``()`` for a fully
-        actuated controller.
-        """
-        action_options = getattr(config, "action_options", None)
-        if action_options is None:
-            return ()
-        for _name, term in action_options:
-            frozen = getattr(term, "frozen_dofs", None)
-            if frozen:
-                return tuple(str(dof) for dof in frozen)
-        return ()
-
     def _get_sensors_dict(
         self,
         robot_cfg: RobotOptions,
         placement_type: str,
         sensors_type: str,
         noisy: bool = False,
-        frozen_dofs: tuple[str, ...] = (),
     ) -> dict[str, SensorOptions]:
         sensors_dict = {}
         spec = TACTILE_SENSORS.get(sensors_type)
         if spec is None:
             raise ValueError(f"Invalid sensors type: {sensors_type}")
 
-        sensor_kwargs = dict(spec.params)
+        level = self.tactile_imperfection or ("strong" if noisy else "clean")
         if noisy:
-            if not spec.noise_params:
-                _log_info(f"TactileSensorsMod: sensor type {sensors_type!r} has no noise model; '/noisy' is a no-op.")
-            sensor_kwargs.update(spec.noise_params)
-        sensor_kwargs["draw_debug"] = True
+            if self.tactile_imperfection not in (None, "strong"):
+                raise ValueError("/noisy conflicts with --tactile_imperfection; use the explicit profile only")
+            import warnings
+
+            warnings.warn("/noisy is deprecated; use --tactile_imperfection=strong", FutureWarning, stacklevel=2)
+        sensor_kwargs = dict(spec.params)
+        sensor_kwargs.update(imperfection_params(sensors_type, level))
+        if self.tactile_sample_points and "n_sample_points" in sensor_kwargs:
+            sensor_kwargs["n_sample_points"] = self.tactile_sample_points
         # Sensor steps DECIMATION times per env step; postprocess takes the temporal
         # median across the in-step history so the obs is robust to per-substep spikes.
         sensor_kwargs["history_length"] = DECIMATION
 
         if placement_type in ["fingertip_links", "links"]:
             assert spec.placement == "link", f"Sensor type {sensors_type!r} is not a link-attached sensor."
+            # Genesis link-contact debug rendering currently assumes a scalar
+            # boolean per env and crashes on multi-env play/video rendering for
+            # link-attached tactile sensors. Keep debug drawing off here.
+            sensor_kwargs["draw_debug"] = False
 
             if placement_type == "fingertip_links":
                 links = robot_cfg.metadata.fingertip_links
             else:
                 links = robot_cfg.metadata.finger_links + [robot_cfg.metadata.palm_link]
 
-            frozen_links = frozen_link_names(links, robot_cfg.dofs_name, frozen_dofs)
-            if frozen_links:
-                _log_info(f"TactileSensorsMod: skipping tactile sensors on frozen links {sorted(frozen_links)}")
             for link_name in links:
-                if link_name in frozen_links:
-                    continue
                 sensors_dict[f"tactile_{sensors_type}_{link_name}"] = SensorOptions(
                     sensor=spec.sensor_cls(**sensor_kwargs),
                     attach_entity_name="robot",
@@ -512,6 +455,7 @@ class TactileSensorsMod(TaskMod):
                 )
         else:
             assert spec.placement == "probes", f"Sensor type {sensors_type!r} is not a probe sensor."
+            sensor_kwargs["draw_debug"] = True
             resolution, subset = self._split_placement_key(placement_type)
             probe_cfgs = robot_cfg.metadata.tactile_probe_cfgs
             if resolution not in probe_cfgs:
@@ -524,12 +468,7 @@ class TactileSensorsMod(TaskMod):
             track_idx_kwargs, track_link_names = _track_link_sensor_args(self._track_link_idx)
             # Only some gs sensor classes accept per-probe normals as a constructor field.
             sensor_takes_normal = "probe_local_normal" in spec.sensor_cls.model_fields
-            frozen_links = frozen_link_names(list(probe_data.keys()), robot_cfg.dofs_name, frozen_dofs)
-            if frozen_links:
-                _log_info(f"TactileSensorsMod: skipping tactile sensors on frozen links {sorted(frozen_links)}")
             for link_name, probe in probe_data.items():
-                if link_name in frozen_links:
-                    continue
                 kwargs = dict(
                     probe_local_pos=probe["local_pos"],
                     probe_radius=probe["radius"],
@@ -539,20 +478,22 @@ class TactileSensorsMod(TaskMod):
                 if spec.needs_track_link:  # Point cloud based sensors require a tracked link
                     kwargs.update(track_idx_kwargs)
                 kwargs.update(sensor_kwargs)
-                sensors_dict[f"tactile_{sensors_type}_{link_name}"] = SensorOptions(
-                    sensor=spec.sensor_cls(
-                        **kwargs,
-                    ),
+                kwargs["probe_radius"] = probe["radius"]
+                count = np.asarray(probe["local_pos"]).size // 3
+                kwargs.update(probe_imperfection_params(sensors_type, level, count))
+                sensors_dict[f"tactile_{sensors_type}_{link_name}"] = TactileSensorOptions(
+                    sensor=spec.sensor_cls(**kwargs),
                     attach_entity_name="robot",
                     attach_link_name=link_name,
                     track_link_names=track_link_names if spec.needs_track_link else [],
                     # Carried for postprocess funcs (e.g. agg_force) since gs sensor
                     # classes like ContactDepthProbe do not expose probe normals.
-                    tactile_probe_local_normal=probe["local_normal"],
+                    tactile_probe_local_normal=np.asarray(probe["local_normal"]).tolist(),
                 )
         return sensors_dict
 
-    # Subset names recognised by ``_split_placement_key``.
+    # Subset names recognised by ``_split_placement_key``; kept in sync with
+    # ``scripts/plot/run_attrs.PLACEMENTS``.
     _PROBE_SUBSETS = ("hand", "tips", "palm", "midfinger", "fingers")
 
     @classmethod
@@ -579,7 +520,7 @@ class TactileSensorsMod(TaskMod):
         if subset == "tips":
             keep = set(metadata.fingertip_links)
         elif subset == "palm":
-            keep = {metadata.palm_link}
+            keep = set(getattr(metadata, "palm_links", None) or [metadata.palm_link])
         elif subset == "midfinger":
             keep = set(metadata.finger_links) - set(metadata.fingertip_links)
         elif subset == "fingers":
@@ -788,9 +729,7 @@ def _iter_tactile_link_names(config: EdenRLConfig) -> list[str]:
             continue
         link = getattr(sensor_options, "attach_link_name", None)
         if link is None:
-            raise ValueError(
-                f"derive_canvas_tactile_layout: tactile sensor {sensor_name!r} has no attach_link_name."
-            )
+            raise ValueError(f"derive_canvas_tactile_layout: tactile sensor {sensor_name!r} has no attach_link_name.")
         links.append(link)
     return links
 
@@ -811,8 +750,8 @@ def _canvas_matches(
 ) -> bool:
     """A canvas matches if every active link is placed on it and the canvas
     ``(h, w)`` equals the runtime grid ``(R, C)`` or its transpose. Extra
-    placements in the canvas that aren't currently active (e.g. frozen fingers)
-    are fine -- they're just dropped from the layout.
+    placements in the canvas that aren't currently active (e.g. links the
+    placement type doesn't cover) are fine -- they're just dropped from the layout.
     """
     cmap = {s["link"]: (int(s["h"]), int(s["w"])) for s in canvas_data["sensors"]}
     if not set(active_links).issubset(cmap.keys()):
@@ -830,8 +769,8 @@ def _repack_active_placements(
 ) -> tuple[tuple[tuple[int, int, int, int], ...], tuple[int, int]]:
     """Drop empty rows / columns from the canvas, returning a tighter layout.
 
-    When some sensors in the canvas JSON aren't active (e.g. frozen fingers
-    under ``in_palm_rotate``), their rows/columns sit unused. The conv kernel
+    When some sensors in the canvas JSON aren't active, their rows/columns sit
+    unused. The conv kernel
     wastes capacity on those zero-padding regions and cross-sensor mixing has
     to bridge larger gaps. Repacking finds the rows + cols that any active
     sensor occupies and remaps each placement to compressed coordinates,
@@ -859,9 +798,7 @@ def _repack_active_placements(
         if col_used[j]:
             new_W += 1
 
-    new_placements = tuple(
-        (row_map[r], col_map[c], h, w) for (r, c, h, w) in placements
-    )
+    new_placements = tuple((row_map[r], col_map[c], h, w) for (r, c, h, w) in placements)
     return new_placements, (new_H, new_W)
 
 
@@ -873,7 +810,7 @@ def derive_canvas_tactile_layout(config: EdenRLConfig) -> dict[str, Any]:
     (or their transposes). Per-sensor placements are filtered + ordered to match
     the ``sensors_options`` iteration order so the encoder's slicer and scatter
     line up. The selected placements are then **repacked** -- empty rows /
-    columns left by frozen sensors are dropped so the conv operates on a dense
+    columns left by inactive sensors are dropped so the conv operates on a dense
     canvas.
 
     Raises a clear error if no canvas matches.
@@ -888,16 +825,13 @@ def derive_canvas_tactile_layout(config: EdenRLConfig) -> dict[str, Any]:
 
     candidates = sorted(_SENSOR_ASSETS_ROOT.glob("*/*/canvas_*.json"))
     if not candidates:
-        raise ValueError(
-            f"derive_canvas_tactile_layout: no canvas JSONs found under {_SENSOR_ASSETS_ROOT}."
-        )
+        raise ValueError(f"derive_canvas_tactile_layout: no canvas JSONs found under {_SENSOR_ASSETS_ROOT}.")
 
     for path in candidates:
         canvas_data = _load_canvas_json(path)
         if _canvas_matches(canvas_data, active_links, base["grid_hw"]):
             placement_lookup = {
-                s["link"]: (int(s["row"]), int(s["col"]), int(s["h"]), int(s["w"]))
-                for s in canvas_data["sensors"]
+                s["link"]: (int(s["row"]), int(s["col"]), int(s["h"]), int(s["w"])) for s in canvas_data["sensors"]
             }
             placements = tuple(placement_lookup[link] for link in active_links)
             canvas_hw = tuple(int(v) for v in canvas_data["canvas_hw"])
@@ -1103,7 +1037,7 @@ class RslRlRunnerMod(TaskMod):
         task_name = config.__class__.__name__
         runner_dict = {
             "experiment_name": task_name,
-            "wandb_project": "eden-" + task_name,
+            "wandb_project": "tgs-" + task_name,
             "logger": "wandb",
             "seed": 42,
             "num_steps_per_env": 24,
@@ -1264,6 +1198,10 @@ class DexHandRslRlRunnerMod(RslRlRunnerMod):
             int,
             "Total training iterations. -1 keeps the task config's default (RUNNER_CFG['max_iterations']).",
         ] = -1,
+        wandb_project: Annotated[
+            str,
+            "W&B project to log to. Empty keeps the task default, 'tgs-<task>'.",
+        ] = "",
         *,
         runner_cfg: dict[str, Any] | None = None,
         ppo_options: rl.RslRlPpoAlgorithmOptions | None = None,
@@ -1300,12 +1238,13 @@ class DexHandRslRlRunnerMod(RslRlRunnerMod):
         self.tactile_encoder = tactile_encoder
         self.encoder = encoder
         self.priv_student = priv_student
+        self.wandb_project = wandb_project
 
     def apply(self, config: EdenRLConfig) -> EdenRLConfig:
         task_name = config.__class__.__name__
         runner_dict = {
             "experiment_name": task_name,
-            "wandb_project": "eden-" + task_name,
+            "wandb_project": "tgs-" + task_name,
             "logger": "wandb",
             "seed": 42,
             "num_steps_per_env": 24,
@@ -1315,6 +1254,8 @@ class DexHandRslRlRunnerMod(RslRlRunnerMod):
         runner_dict.update(copy.deepcopy(self.runner_cfg))
         if self.max_iters >= 0:
             runner_dict["max_iterations"] = self.max_iters
+        if self.wandb_project:
+            runner_dict["wandb_project"] = self.wandb_project
 
         stage = self.stage
         if stage == 1:  # teacher RL
@@ -1407,9 +1348,9 @@ class DexHandRslRlRunnerMod(RslRlRunnerMod):
         if "tactile_sensors" in all_group_names:
             tcfg = copy.deepcopy(TACTILE_ENCODER_CFGS[self.tactile_encoder])
             kind = tcfg.get("kind")
-            if kind in ("tactile_cnn", "tactile_convrnn"):
+            if kind in PER_SENSOR_LAYOUT_KINDS:
                 tcfg["tactile_layout"] = derive_tactile_layout(config)
-            elif kind in ("tactile_canvas_cnn", "tactile_canvas_convrnn"):
+            elif kind in CANVAS_LAYOUT_KINDS:
                 tcfg["tactile_layout"] = derive_canvas_tactile_layout(config)
             encoder_cfg["tactile_sensors"] = tcfg
 

@@ -30,12 +30,18 @@ from .tactile_encoders import (
     TactileCanvasCNNEncoder,
     TactileCanvasConvRNNEncoder,
     TactileCNNEncoder,
+    TactileConvGRUEncoder,
     TactileConvRNNEncoder,
     TactileLayout,
 )
 
-
 # ---- encoder construction ----------------------------------------------
+
+# Encoder kinds that need a derived layout injected into their cfg before
+# construction. `task_mods.TactileSensorsMod` reads these to pick which
+# derive_* helper to call, so keep the dispatch below driven by the same sets.
+PER_SENSOR_LAYOUT_KINDS = frozenset({"tactile_cnn", "tactile_convrnn", "tactile_convgru"})
+CANVAS_LAYOUT_KINDS = frozenset({"tactile_canvas_cnn", "tactile_canvas_convrnn"})
 
 
 def _build_encoder(
@@ -54,7 +60,20 @@ def _build_encoder(
             raise ValueError(f"Unknown keys in encoder_cfg['{group}']: {list(cfg.keys())}")
         return MLP(in_dim, out_dim, hidden, act)
 
-    if kind in ("tactile_cnn", "tactile_convrnn"):
+    if kind == "tactile_convgru":
+        layout = TactileLayout.from_dict(cfg.pop("tactile_layout"))
+        if layout.flat_dim != in_dim:
+            raise ValueError(
+                f"encoder_cfg['{group}']: tactile_layout flat_dim {layout.flat_dim} "
+                f"does not match observed feature dim {in_dim} for '{group}'."
+            )
+        output_dim = cfg.pop("output_dim")
+        convrnn_cfg = cfg.pop("convrnn")
+        if cfg:
+            raise ValueError(f"Unknown keys in encoder_cfg['{group}']: {list(cfg.keys())}")
+        return TactileConvGRUEncoder(layout, convrnn_cfg, output_dim)
+
+    if kind in PER_SENSOR_LAYOUT_KINDS:
         layout = TactileLayout.from_dict(cfg.pop("tactile_layout"))
         if layout.flat_dim != in_dim:
             raise ValueError(
@@ -73,7 +92,7 @@ def _build_encoder(
             raise ValueError(f"Unknown keys in encoder_cfg['{group}']: {list(cfg.keys())}")
         return TactileConvRNNEncoder(layout, convrnn_cfg, output_dim, shared_per_sensor=shared)
 
-    if kind in ("tactile_canvas_cnn", "tactile_canvas_convrnn"):
+    if kind in CANVAS_LAYOUT_KINDS:
         layout = CanvasTactileLayout.from_dict(cfg.pop("tactile_layout"))
         if layout.flat_dim != in_dim:
             raise ValueError(
@@ -107,13 +126,17 @@ def _build_encoder(
 
 
 def _encoder_output_dim(encoder: nn.Module, group: str) -> int:
-    if isinstance(encoder, (
-        TactileCNNEncoder,
-        TactileConvRNNEncoder,
-        TactileCanvasCNNEncoder,
-        TactileCanvasConvRNNEncoder,
-        GroupRNNEncoder,
-    )):
+    if isinstance(
+        encoder,
+        (
+            TactileCNNEncoder,
+            TactileConvGRUEncoder,
+            TactileConvRNNEncoder,
+            TactileCanvasCNNEncoder,
+            TactileCanvasConvRNNEncoder,
+            GroupRNNEncoder,
+        ),
+    ):
         return encoder.output_dim
     return _last_linear_out_features(cast(nn.Sequential, encoder), group)
 
@@ -295,9 +318,16 @@ class TactilePreEncodeMLPModel(_TactilePreEncodeBuild, MLPModel):
         for g in self.obs_groups_encode:
             enc = self.encoders[g]
             if _encoder_recurrent(enc):
+                # Recurrent encoders unpad their own output.
                 parts.append(enc(obs[g], masks=masks, hidden_state=per_group_state.get(g)))
             else:
-                parts.append(enc(obs[g]))
+                out = enc(obs[g])
+                # A feed-forward encoder returns the padded (T, B, ...) batch, so the cat
+                # below fails on the leading dims when a group like tactile_cnn sits
+                # alongside a recurrent one. Unpad to the recurrent layout first.
+                if masks is not None and self.is_recurrent:
+                    out = unpad_trajectories(out, masks)
+                parts.append(out)
         return torch.cat(parts, dim=-1)
 
     def get_latent(
@@ -310,9 +340,14 @@ class TactilePreEncodeMLPModel(_TactilePreEncodeBuild, MLPModel):
         pass_through = self._pass_through_latent(obs)
         encoded = self._encoded_latent(obs, masks, per_group)
         if masks is not None and self.is_recurrent:
-            # Recurrent encoders already unpadded their output; unpad pass-through to match.
-            if pass_through.numel() > 0:
-                pass_through = unpad_trajectories(pass_through, masks)
+            # Recurrent encoders already unpadded their output; match pass-through to it.
+            # An empty pass-through still carries the padded batch dim, so it is rebuilt
+            # rather than unpadded (every obs group encoded, e.g. a proprio-only student).
+            pass_through = (
+                unpad_trajectories(pass_through, masks)
+                if pass_through.numel() > 0
+                else encoded.new_zeros((*encoded.shape[:-1], 0))
+            )
         return torch.cat([pass_through, encoded], dim=-1)
 
     # ---- hidden state routing ---------------------------------------
@@ -353,10 +388,14 @@ class TactilePreEncodeMLPModel(_TactilePreEncodeBuild, MLPModel):
         hidden_state: HiddenState = None,
         stochastic_output: bool = False,
     ) -> torch.Tensor:
-        # When recurrent, route saved hidden_state to each encoder's internal buffer
+        # When recurrent, route the saved hidden_state to each encoder's internal buffer
         # AND pass the per-group split into get_latent (used by batch-mode forward).
+        # A batch-mode call (masks set) belongs to one minibatch of envs, so its state
+        # is used transiently: writing it to the buffers would leave the next rollout
+        # step carrying a state one minibatch wide.
         if self.is_recurrent and hidden_state is not None:
-            self.set_hidden_state(hidden_state)
+            if masks is None:
+                self.set_hidden_state(hidden_state)
             hs_for_latent = hidden_state
         else:
             hs_for_latent = None
@@ -468,9 +507,16 @@ class TactilePreEncodeRecurrentModel(_TactilePreEncodeBuild, MLPModel):
         for g in self.obs_groups_encode:
             enc = self.encoders[g]
             if _encoder_recurrent(enc):
+                # Recurrent encoders unpad their own output.
                 parts.append(enc(obs[g], masks=masks, hidden_state=per_group_state.get(g)))
             else:
-                parts.append(enc(obs[g]))
+                out = enc(obs[g])
+                # A feed-forward encoder returns the padded (T, B, ...) batch, so the cat
+                # below fails on the leading dims when a group like tactile_cnn sits
+                # alongside a recurrent one. Unpad to the recurrent layout first.
+                if masks is not None and self.is_recurrent:
+                    out = unpad_trajectories(out, masks)
+                parts.append(out)
         return torch.cat(parts, dim=-1)
 
     def get_latent(
@@ -483,9 +529,15 @@ class TactilePreEncodeRecurrentModel(_TactilePreEncodeBuild, MLPModel):
         pass_through = self._pass_through_latent(obs)
         encoded = self._encoded_latent(obs, masks, per_group)
         encoder_is_recurrent = bool(self._recurrent_encoder_groups)
-        if masks is not None and pass_through.numel() > 0 and encoder_is_recurrent:
-            # Recurrent encoders already unpadded their output; unpad pass-through to match.
-            pass_through = unpad_trajectories(pass_through, masks)
+        if masks is not None and encoder_is_recurrent:
+            # Recurrent encoders already unpadded their output; match pass-through to it.
+            # An empty pass-through still carries the padded batch dim, so it is rebuilt
+            # rather than unpadded (every obs group encoded, e.g. a proprio-only student).
+            pass_through = (
+                unpad_trajectories(pass_through, masks)
+                if pass_through.numel() > 0
+                else encoded.new_zeros((*encoded.shape[:-1], 0))
+            )
         pre = torch.cat([pass_through, encoded], dim=-1)
         if masks is not None and encoder_is_recurrent:
             # Encoders already unpadded; running the top RNN with masks would unpad again.
@@ -546,7 +598,9 @@ class TactilePreEncodeRecurrentModel(_TactilePreEncodeBuild, MLPModel):
         hidden_state: HiddenState = None,
         stochastic_output: bool = False,
     ) -> torch.Tensor:
-        if hidden_state is not None:
+        # A batch-mode call (masks set) belongs to one minibatch of envs, so its state is
+        # used transiently -- see the note in TactilePreEncodeMLPModel.forward.
+        if hidden_state is not None and masks is None:
             self.set_hidden_state(hidden_state)
         latent = self.get_latent(obs, masks, hidden_state)
         mlp_output = self.mlp(latent)

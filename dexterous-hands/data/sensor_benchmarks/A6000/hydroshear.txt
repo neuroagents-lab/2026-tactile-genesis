@@ -1,0 +1,14 @@
+ours, rolling out in_palm_rotate task on xhand1 with 5 sensors
+  num_envs        mean         std
+       256      59.593       1.120
+       512      60.054       1.850
+      1024      63.494       2.850
+      2048      69.310       3.101
+    
+HydroShear
+  num_envs        mean         std
+       256      33.805       1.505
+       512      57.042       1.787
+      1024     103.736       1.593
+      2048     not reported
+    

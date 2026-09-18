@@ -262,7 +262,7 @@ def main():
 
     # Load task config
     config = get_task_config_from_args(args, upload_logs=False)
-    config.env_options.num_eval_envs = 1
+    config.env_options.num_envs = 1
     config.env_options.background_color = (1.0, 1.0, 1.0)
 
     # Create environment

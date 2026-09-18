@@ -11,8 +11,19 @@ from utils import get_asset_path
 
 @ROBOT_REGISTRY.register(name="sharpa")
 class SharpaHand(RobotOptions):
-    file: str = get_asset_path("hands/sharpa/sharpa_right_updated_effort.urdf")
-    material: MaterialLike = RigidMaterialOptions(gravity_compensation=0.0)
+    # The vendor's MJCF, not their URDF: URDF carries no actuator description, so Genesis
+    # falls back to its own generic PD gains and a task then has to restate them. The MJCF
+    # declares a position actuator per joint (`kp` with `dampratio="0.9"`), per-joint armature,
+    # frictionloss and damping through its joint classes, and elastomer pads on the distal
+    # links. Leaving every `default_dofs_*` field empty here is what lets those reach the sim.
+    file: str = get_asset_path("hands/sharpa/right_sharpa_wave.xml")
+    # 0.8 uniformly, and uniform is a modelling compromise: the real hand is metallic with grippier fingertips, but Genesis
+    # takes friction per geom and the task has no per-link friction support, so palm and fingertips
+    # share one value. The number matters because Genesis resolves a contact as
+    # `max(hand, object * ratio)` (matching MuJoCo), so the hand sets the floor on contact friction:
+    # at the ~1.0 default every object friction draw below 1.0 was inert. 0.8 puts the floor at the
+    # bottom of the object range the tasks sample, so the whole range reaches the dynamics.
+    material: MaterialLike = RigidMaterialOptions(gravity_compensation=0.0, friction=0.8)
 
     up: tuple[int, int, int] = (0, 0, 1)
     front: tuple[int, int, int] = (1, 0, 0)
@@ -42,6 +53,14 @@ class SharpaHand(RobotOptions):
         "right_pinky_DIP",
     ]
 
+    # Enumerate each joint explicitly rather than using a `{"*": 0.0}` glob.
+    # Eden's config `_deep_merge` joins dicts, so a glob key would survive
+    # alongside per-joint overrides from a sample-grasp YAML and Eden's
+    # `resolve_matching_names_values` rejects a joint matching both `*` and
+    # its explicit key. Per-joint keys merge cleanly with one match each.
+    # A non-empty dict is also required so Eden broadcasts `default_dofs_pos`
+    # to `[num_envs, n_dofs]`; an empty dict leaves it `[1, n_dofs]` and the
+    # `RandomizeDefaultDofsPos` event term fails with a shape mismatch.
     default_dofs_pos: dict[str, float] = dict.fromkeys(dofs_name, 0.0)
 
     metadata: ClassVar[MetadataOptions] = MetadataOptions(
@@ -72,11 +91,16 @@ class SharpaHand(RobotOptions):
             "right_pinky_DP",
         ],
         palm_link="right_hand_C_MC",
-        calibration_params="data/sharpa/manual_params.yaml",
+        palm_normal=(1.0, 0.0, 0.0),
+        grasp_center=(0.0, 0.015, 0.07),
+        # Keyed by resolution. actual covers the fingertip pads at nominal
+        # 1 mm spacing; med provides synthetic whole-hand coverage with
+        # Wuji-matched regional counts. TactileSensorsMod filters subsets.
         tactile_probe_cfgs={
-            "low": get_asset_path("sensors/sharpa/low/probes_98_sharpa.json"),
-            "med": get_asset_path("sensors/sharpa/med/probes_207_hand_sharpa.json"),
-            "high": get_asset_path("sensors/sharpa/high/probes_782_hand_sharpa.json"),
+            "actual": get_asset_path("sensors/sharpa/actual/probes_1206_tips_sharpa.json"),
+            "low": get_asset_path("sensors/sharpa/low/probes_hand.json"),
+            "med": get_asset_path("sensors/sharpa/med/probes_526_hand_sharpa.json"),
+            "high": get_asset_path("sensors/sharpa/high/probes_hand.json"),
         },
         priv_sensor_cfgs={
             "fingertips": {

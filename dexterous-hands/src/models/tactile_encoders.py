@@ -482,9 +482,13 @@ class TactileConvRNNEncoder(nn.Module):
             if hidden_state is None:
                 state = self._zero_state(B, x.device, x.dtype)
             else:
-                # Stash the packed wire-state into self._state for reuse.
+                # `set_hidden_state` unpacks into `self._state`, so save and restore the
+                # rollout state around it: a minibatch replay must not leave its own
+                # state behind for the next env step to resume from.
+                rollout_state = self._state
                 self.set_hidden_state(hidden_state)
                 state = self._state if self._state is not None else self._zero_state(B, x.device, x.dtype)
+                self._state = rollout_state
 
             outs = []
             for t in range(T):
@@ -502,6 +506,208 @@ class TactileConvRNNEncoder(nn.Module):
             self._state = self._zero_state(N, x.device, x.dtype)
         step_outputs, self._state = self._step(frames, self._state)
         return self._project(step_outputs)
+
+
+class TactileConvGRUEncoder(nn.Module):
+    """Per-sensor ConvGRU encoder: the hidden state is the output, one conv per grid shape.
+
+    Two differences from :class:`TactileConvRNNEncoder`, which wraps pt_tnn's cells:
+
+    - **The output carries the memory.** A ConvGRU returns its hidden state, so what
+      the policy sees is the accumulated history. ``IntersectionRNNCell`` instead
+      returns ``gy * input + (1 - gy) * y``, a gated blend of the *current* frame with
+      a feedforward transform, and routes the state only into the gates -- it is built
+      to pass activity through network *depth* while the state passes through time, so
+      as a single-layer temporal encoder most of its recurrence is unused.
+    - **Sensors sharing a grid shape run in one convolution.** Per-sensor weights are
+      kept by stacking sensors along the channel axis and using grouped convolutions,
+      so an 11-sensor hand costs one conv per distinct ``(H, W)`` (four, for xhand1's
+      med placement) instead of 11 individually launched kernels per timestep.
+
+    ``convrnn_cfg`` keys: ``out_channels`` (per-sensor hidden channels), ``ksize``
+    (kernel cap, shrunk per sensor to fit small patches), ``layernorm``.
+    """
+
+    is_recurrent = True
+    state_slots = 1
+
+    def __init__(
+        self, layout: TactileLayout, convrnn_cfg: dict[str, Any], output_dim: int, shared_per_sensor: bool = False
+    ) -> None:
+        super().__init__()
+        if layout.history_length != 1:
+            raise ValueError(
+                "TactileConvGRUEncoder requires layout.history_length == 1: the cell carries "
+                f"temporal memory in its state, so stacked obs history is discarded (got "
+                f"{layout.history_length})."
+            )
+        del shared_per_sensor  # weights are per-sensor; grouping is a batching detail
+
+        cfg = dict(convrnn_cfg)
+        channels = int(cfg.pop("out_channels"))
+        ksize_cap = int(cfg.pop("ksize", 3))
+        layernorm = bool(cfg.pop("layernorm", True))
+        cfg.pop("cell_type", None)
+        if cfg:
+            raise ValueError(f"Unknown keys in convrnn cfg: {sorted(cfg)}")
+
+        self.layout = layout
+        self._channels = channels
+        self._output_dim = output_dim
+
+        # Sensors are processed in groups sharing a grid shape, so each group is one
+        # grouped convolution. `_group_members` maps back to original sensor order.
+        shapes: dict[tuple[int, int], list[int]] = {}
+        for idx, hw in enumerate(layout.grid_hw):
+            shapes.setdefault(hw, []).append(idx)
+        self._group_shapes: list[tuple[int, int]] = list(shapes)
+        self._group_members: list[list[int]] = [shapes[hw] for hw in self._group_shapes]
+
+        feats = layout.features_per_probe
+        self.gate_convs = nn.ModuleList()
+        self.cand_convs = nn.ModuleList()
+        self.gate_norms = nn.ModuleList()
+        for (h, w), members in zip(self._group_shapes, self._group_members, strict=True):
+            s = len(members)
+            k = _effective_ksize(ksize_cap, h, w)
+            self.gate_convs.append(nn.Conv2d(s * (feats + channels), s * 2 * channels, k, padding="same", groups=s))
+            self.cand_convs.append(nn.Conv2d(s * (feats + channels), s * channels, k, padding="same", groups=s))
+            self.gate_norms.append(nn.LayerNorm([s * 2 * channels, h, w]) if layernorm else nn.Identity())
+
+        per_sensor_dims = _split_output_dim(output_dim, layout.num_sensors)
+        self.projs = nn.ModuleList(
+            [nn.Linear(channels * h * w, d_s) for (h, w), d_s in zip(layout.grid_hw, per_sensor_dims, strict=True)]
+        )
+        self._state: list[torch.Tensor] | None = None
+
+    @property
+    def output_dim(self) -> int:
+        return self._output_dim
+
+    @property
+    def _per_sensor_state_dims(self) -> list[int]:
+        return [self._channels * h * w for (h, w) in self.layout.grid_hw]
+
+    # ---- state lifecycle (mirrors rsl_rl.modules.rnn.RNN) ----------------
+
+    def _zero_state(self, num_envs: int, device: torch.device, dtype: torch.dtype) -> list[torch.Tensor]:
+        return [
+            torch.zeros(num_envs, len(members) * self._channels, h, w, device=device, dtype=dtype)
+            for (h, w), members in zip(self._group_shapes, self._group_members, strict=True)
+        ]
+
+    # Both mutators rebuild the state out-of-place. The state *is* the output here, so
+    # `_project` holds a view of it while it is still in the autograd graph; zeroing or
+    # detaching rows in place would bump its version and break `loss.backward()`.
+    # (rsl_rl's RNN can mutate in place because its output is a separate tensor.)
+
+    def reset(self, dones: torch.Tensor | None = None) -> None:
+        if dones is None:
+            self._state = None
+        elif self._state is not None:
+            keep = (dones != 1).reshape(-1, 1, 1, 1).to(self._state[0].dtype)
+            self._state = [st * keep for st in self._state]
+
+    def detach_hidden_state(self, dones: torch.Tensor | None = None) -> None:
+        if self._state is None:
+            return
+        if dones is None:
+            self._state = [st.detach() for st in self._state]
+        else:
+            mask = (dones == 1).reshape(-1, 1, 1, 1)
+            self._state = [torch.where(mask, st.detach(), st) for st in self._state]
+
+    def get_hidden_state(self) -> torch.Tensor | None:
+        """Pack group states into ``(1, num_envs, total_state_dim)`` in sensor order."""
+        if self._state is None:
+            return None
+        n = self._state[0].shape[0]
+        per_sensor: list[torch.Tensor | None] = [None] * self.layout.num_sensors
+        for st, members in zip(self._state, self._group_members, strict=True):
+            for slot, sensor in enumerate(members):
+                chunk = st[:, slot * self._channels : (slot + 1) * self._channels]
+                per_sensor[sensor] = chunk.reshape(n, -1)
+        return torch.cat([p for p in per_sensor if p is not None], dim=-1).unsqueeze(0)
+
+    def _unpack_state(self, hidden_state: Any) -> list[torch.Tensor] | None:
+        """Wire format ``(1, N, total_state_dim)`` -> one grouped tensor per grid shape."""
+        if hidden_state is None:
+            return None
+        if isinstance(hidden_state, (tuple, list)):
+            hidden_state = hidden_state[0]
+        flat = hidden_state.squeeze(0)
+        n = flat.shape[0]
+        parts = flat.split(self._per_sensor_state_dims, dim=-1)
+        return [
+            torch.cat([parts[sensor].reshape(n, self._channels, h, w) for sensor in members], dim=1)
+            for (h, w), members in zip(self._group_shapes, self._group_members, strict=True)
+        ]
+
+    def set_hidden_state(self, hidden_state: Any) -> None:
+        self._state = self._unpack_state(hidden_state)
+
+    def get_state_tuple(self) -> tuple[torch.Tensor, ...]:
+        h = self.get_hidden_state()
+        return () if h is None else (h,)
+
+    def set_state_tuple(self, tup: tuple[torch.Tensor, ...]) -> None:
+        self.set_hidden_state(tup[0] if tup else None)
+
+    # ---- forward --------------------------------------------------------
+
+    def _step(self, frames: list[torch.Tensor], state: list[torch.Tensor]) -> list[torch.Tensor]:
+        """One ConvGRU step per grid-shape group; returns the new state (= the output)."""
+        new_state = []
+        for gi, (x, h) in enumerate(zip(frames, state, strict=True)):
+            s = len(self._group_members[gi])
+            xh = self._interleave(x, h, s)
+            gates = self.gate_norms[gi](self.gate_convs[gi](xh))
+            z, r = gates.chunk(2, dim=1)
+            z, r = torch.sigmoid(z), torch.sigmoid(r)
+            cand = torch.tanh(self.cand_convs[gi](self._interleave(x, r * h, s)))
+            new_state.append((1.0 - z) * h + z * cand)
+        return new_state
+
+    def _interleave(self, x: torch.Tensor, h: torch.Tensor, groups: int) -> torch.Tensor:
+        """Order channels sensor-major as ``[x_0, h_0, x_1, h_1, ...]`` for grouped convs."""
+        n = x.shape[0]
+        spatial = x.shape[-2:]
+        xs = x.reshape(n, groups, -1, *spatial)
+        hs = h.reshape(n, groups, -1, *spatial)
+        return torch.cat([xs, hs], dim=2).reshape(n, -1, *spatial)
+
+    def _project(self, state: list[torch.Tensor]) -> torch.Tensor:
+        outs: list[torch.Tensor | None] = [None] * self.layout.num_sensors
+        for st, members in zip(state, self._group_members, strict=True):
+            n = st.shape[0]
+            for slot, sensor in enumerate(members):
+                chunk = st[:, slot * self._channels : (slot + 1) * self._channels]
+                outs[sensor] = self.projs[sensor](chunk.reshape(n, -1))
+        return torch.cat([o for o in outs if o is not None], dim=-1)
+
+    def _grouped_frames(self, per_sensor: list[torch.Tensor]) -> list[torch.Tensor]:
+        return [torch.cat([per_sensor[sensor] for sensor in members], dim=1) for members in self._group_members]
+
+    def forward(self, x: torch.Tensor, masks: torch.Tensor | None = None, hidden_state: Any = None) -> torch.Tensor:
+        grids = self.layout.slice_per_sensor(x)  # (..., T_hist, F, H_s, W_s) each
+
+        if masks is not None:
+            # Minibatch replay: the state stays local, so it cannot clobber the
+            # rollout state held in `self._state`.
+            state = self._unpack_state(hidden_state)
+            if state is None:
+                state = self._zero_state(x.shape[1], x.device, x.dtype)
+            outs = []
+            for t in range(x.shape[0]):
+                state = self._step(self._grouped_frames([g[t, :, -1] for g in grids]), state)
+                outs.append(self._project(state))
+            return unpad_trajectories(torch.stack(outs, dim=0), masks)
+
+        n = x.shape[0]
+        if self._state is None or self._state[0].shape[0] != n:
+            self._state = self._zero_state(n, x.device, x.dtype)
+        self._state = self._step(self._grouped_frames([g[:, -1] for g in grids]), self._state)
+        return self._project(self._state)
 
 
 class GroupRNNEncoder(nn.Module):
@@ -1017,8 +1223,12 @@ class TactileCanvasConvRNNEncoder(nn.Module):
             if hidden_state is None:
                 state = self._zero_state(B, x.device, x.dtype)
             else:
+                # See TactileConvRNNEncoder.forward: keep the minibatch state out of
+                # the rollout buffer.
+                rollout_state = self._state
                 self.set_hidden_state(hidden_state)
                 state = self._state if self._state is not None else self._zero_state(B, x.device, x.dtype)
+                self._state = rollout_state
 
             outs: list[torch.Tensor] = []
             for t in range(T):

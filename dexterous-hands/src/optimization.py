@@ -1,4 +1,5 @@
 import json
+import os
 from typing import TYPE_CHECKING, Any
 
 import genesis as gs
@@ -95,6 +96,14 @@ def apply_params_to_config(params: dict[str, Any], config: "EdenRLConfig") -> "E
     # Update runner algorithm and actor/critic from params
     algorithm_updates = {k: params[k] for k in params if _PARAM_TO_CONFIG_KEY_MAP.get(k) == "algorithm"}
 
+    # RND weight lives on the algorithm's rnd_cfg, which is built before this runs.
+    # Units match the --rnd CLI flag: rsl_rl scales it by env.dt internally.
+    if "rnd_weight" in params:
+        existing_rnd = getattr(config.runner_options.algorithm, "rnd_cfg", None)
+        if existing_rnd is None:
+            raise ValueError("Trial searches 'rnd_weight' but the runner has no rnd_cfg; launch with --rnd > 0.")
+        algorithm_updates["rnd_cfg"] = existing_rnd.model_copy(update={"weight": params["rnd_weight"]})
+
     # Auxiliary distillation loss weights: params "aux_<name>" set the weight of
     # the auxiliary loss whose "name" is <name>. Only applies when the runner's
     # algorithm carries auxiliary losses (i.e. the distillation stage).
@@ -155,10 +164,25 @@ def apply_params_to_config(params: dict[str, Any], config: "EdenRLConfig") -> "E
     return config.model_copy(update={"reward_options": new_rewards, "runner_options": new_runner})
 
 
-def sample_hyperparams(
-    trial: optuna.Trial,
-    hyperparam_ranges: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+def resolve_storage(storage: str | None):
+    """Turn an ``--opt_storage`` string into an Optuna storage.
+
+    A ``journal:<path>`` URL selects Optuna's file-journal backend, the supported way to share
+    a study across machines over NFS. SQLite is not: a dozen cluster workers writing one .db
+    over NFS hit lock timeouts and can corrupt it. Anything else passes through as an RDB URL.
+    """
+    if not storage or not storage.startswith("journal:"):
+        return storage
+
+    from optuna.storages import JournalStorage
+    from optuna.storages.journal import JournalFileBackend
+
+    path = storage[len("journal:") :]
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    return JournalStorage(JournalFileBackend(path))
+
+
+def sample_hyperparams(trial: optuna.Trial, hyperparam_ranges: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     Sample reward weights and PPO actor/critic/algorithm hyperparameters for a single trial.
     """
@@ -192,7 +216,7 @@ def run_evaluation(config, runner, n_episodes: int, device, save_video: bool = F
     env = RslRlVecEnvWrapper.from_config(config, show_viewer=False, eval_mode=True)
 
     policy = runner.get_inference_policy(device=device)
-    # Recurrent policies cache hidden state with training batch size; eval env may use fewer envs (e.g. num_eval_envs).
+    # Recurrent policies cache hidden state with training batch size; the eval env may use fewer envs.
     # Reset so the first forward allocates hidden state for env.num_envs.
     if hasattr(runner.alg, "actor"):
         runner.alg.actor.reset()
@@ -207,7 +231,7 @@ def run_evaluation(config, runner, n_episodes: int, device, save_video: bool = F
 
     if save_video:
         rec = env.unwrapped.cameras["rec"]
-        rec.start_recording()
+        rec.start_recording(os.path.join(runner.logger.log_dir, "eval.mp4"), fps=1.0 / env.dt)
 
     with torch.no_grad():
         while n_completed_episodes < n_episodes:
@@ -223,6 +247,6 @@ def run_evaluation(config, runner, n_episodes: int, device, save_video: bool = F
                 n_completed_episodes += n_to_record
                 current_returns[done_flat] = 0.0
     if save_video:
-        rec.stop_recording(runner.logger.log_dir)
+        rec.stop_recording()
     env.close()
     return episode_returns.mean().item() if n_completed_episodes else 0.0

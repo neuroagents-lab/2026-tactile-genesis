@@ -1,6 +1,7 @@
 import argparse
 import copy
 import json
+import os
 import re
 import subprocess
 import sys
@@ -23,7 +24,13 @@ from eden.utils.configs import EdenRLConfig
 from eden.utils.registry import Registry
 from rsl_rl.runners import DistillationRunner, OnPolicyRunner
 
-DEFAULT_TASK = "in_palm_rotate"
+DEFAULT_TASK = "in_fingers_rotate"
+DEFAULT_NUM_EVAL_ENVS = 16
+DEFAULT_RIGID_SOLVER_OPTIONS = {
+    "solver": "newton",
+    "friction_cone": "elliptic",
+    "contact_resolution": "signorini",
+}
 
 
 TASK_REGISTRY.add_search_path("tasks")
@@ -38,7 +45,6 @@ def _load_tasks():
     global _loaded_tasks
     if not _loaded_tasks:
         import entities.robots  # noqa: F401
-        import tasks  # noqa: F401
 
         _loaded_tasks = True
 
@@ -98,7 +104,7 @@ def build_run_name(
     parts.append("no_tactile" if sensors in ("", "none") else sensors)
     if config:
         parts.append(FsPath(config).stem)
-    return "-".join(parts)
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", "-".join(parts)).strip(".-") or "run"
 
 
 def load_config_section(config_paths: list[str | None], section_name: str) -> dict[str, Any]:
@@ -144,18 +150,30 @@ def get_task_config(
     config_override_path: str = "",
 ) -> ConfigurableOptions:
     config = TASK_REGISTRY.build(task_name, **(modifiers or {}))
+    if config.env_options is not None:
+        config.env_options = config.env_options.model_copy(update=DEFAULT_RIGID_SOLVER_OPTIONS)
 
     if config_override_path:
         config = config.with_overrides_from_file(config_override_path)
+        # TactileSensorsMod deletes the tactile observation group for --sensors=none, but an
+        # override applied afterwards can still name it in an observation set.
+        if config.runner_options is not None and not hasattr(config.observation_options, "tactile_sensors"):
+            config.runner_options.obs_groups = {
+                name: [group for group in groups if group != "tactile_sensors"]
+                for name, groups in config.runner_options.obs_groups.items()
+            }
+
+    from smooth_control import prepare_smooth_config
+
+    prepare_smooth_config(config)
 
     if config.runner_options is not None:
         class_name = config.__class__.__name__
         if config.runner_options.experiment_name == class_name:
             config.runner_options.experiment_name = task_name
-        if config.runner_options.wandb_project == "eden-" + class_name:
-            config.runner_options.wandb_project = "eden-" + task_name
-        config.runner_options.run_name = re.sub(r"[/\\#?%:]", "-", run_name)
-        config.runner_options.enable_print = False
+        if config.runner_options.wandb_project == "tgs-" + class_name:
+            config.runner_options.wandb_project = "tgs-" + task_name
+        config.runner_options.run_name = re.sub(r"[/\\#?%:]", "-", run_name)[:64]
 
     return config
 
@@ -163,8 +181,9 @@ def get_task_config(
 def get_task_config_from_args(args: argparse.Namespace, run_name: str = "", upload_logs: bool = True):
     _load_tasks()
 
-    if args.full_config:
-        config = EdenRLConfig.load_from_file(args.full_config)
+    full_config = getattr(args, "full_config", "")
+    if full_config:
+        config = EdenRLConfig.load_from_file(full_config)
         if args.config:
             config = config.with_overrides_from_file(args.config)
     else:
@@ -175,6 +194,9 @@ def get_task_config_from_args(args: argparse.Namespace, run_name: str = "", uplo
             modifiers=mod_dict,
             config_override_path=args.config,
         )
+    from smooth_control import prepare_smooth_config
+
+    prepare_smooth_config(config)
     runner_options = getattr(config, "runner_options", None)
     if runner_options is not None and eden_dist.is_distributed():
         config.runner_options.device = "cuda:0"
@@ -185,33 +207,57 @@ def get_task_config_from_args(args: argparse.Namespace, run_name: str = "", uplo
         # Don't log to wandb. Setting to None will cause error with rsl_rl runner.
         config.runner_options.logger = "tensorboard"
 
+    if runner_options is not None and getattr(args, "seed", None) is not None:
+        config.runner_options.seed = args.seed
+
+    # eden's parser defines --max_iters (sentinel -1) but leaves applying it to the
+    # caller, so without this the flag parses and silently does nothing.
+    if runner_options is not None and getattr(args, "max_iters", -1) > 0:
+        config.runner_options.max_iterations = args.max_iters
+
     return config
 
 
 def get_argparser(description: str):
     _load_tasks()
     parser = get_eden_task_argparser(description=description, default_task_name=DEFAULT_TASK)
+    # Eden past 61dd0ca drops `--full_config`, telling a saved config from a partial override by
+    # content on `--config` instead. `get_task_config_from_args` and the checkpoint-video
+    # subprocess still address a saved config by name, so define the flag when Eden does not.
+    if not any("--full_config" in action.option_strings for action in parser._actions):
+        parser.add_argument("--full_config", type=str, default=None, help="Path to a saved config (.json/.yaml).")
     parser.add_argument("--actor_checkpoint", type=str, default=None, help="Path to the actor checkpoint file.")
     parser.add_argument("--critic_checkpoint", type=str, default=None, help="Path to the critic checkpoint file.")
+    parser.add_argument(
+        "--num_eval_envs",
+        type=int,
+        default=DEFAULT_NUM_EVAL_ENVS,
+        help="Env count for play/video/eval builds (training keeps env_options.num_envs).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Override the runner seed (default 42). Use to run the same recipe across seeds.",
+    )
     return parser
 
 
-def position_camera_config(config: EdenRLConfig) -> EdenRLConfig:
-    # Respect an explicitly configured recording camera from the task/defaults YAML.
-    if config.cameras_options is None:
-        config.cameras_options = CamerasOptions()
-    if getattr(config.cameras_options, "rec", None) is not None:
-        return config
+def set_eval_num_envs(config: EdenRLConfig, num_envs: int) -> EdenRLConfig:
+    """Set the env count for an eval/video build of ``config``.
 
-    n_per_row = config.env_options.num_eval_envs ** (0.5)
-    corner_pos = tuple(s * n_per_row for s in config.env_options.env_spacing)
-    config.cameras_options._locked = False
-    config.cameras_options.rec = CameraOptions(
-        cam_pos=(corner_pos[0] * 0.9, corner_pos[1] * 0.8, 0.8),
-        cam_lookat=(corner_pos[0] * 0.5, corner_pos[1] * 0.5, 0.1),
-        fov=40.0,
-    )
+    Eden builds ``env_options.num_envs`` envs whatever ``eval_mode`` is, so every
+    eval path has to shrink the count itself.
+    """
+    config.env_options._locked = False
+    config.env_options.num_envs = num_envs
     return config
+
+
+def position_camera_config(config: EdenRLConfig) -> EdenRLConfig:
+    from checkpoint_recording import configure_checkpoint_camera
+
+    return configure_checkpoint_camera(config)
 
 
 def save_video_from_checkpoint(
@@ -220,18 +266,28 @@ def save_video_from_checkpoint(
     seconds: float = 10.0,
     video_path: str | None = None,
     tactile_npz_path: str | None = None,
+    num_envs: int = DEFAULT_NUM_EVAL_ENVS,
 ) -> None:
     print(f"Saving video from checkpoint: {checkpoint} ...")
     # Set camera position for recording
-    config = position_camera_config(config)
+    config = position_camera_config(set_eval_num_envs(config, num_envs))
 
     env = RslRlVecEnvWrapper.from_config(config, show_viewer=False, eval_mode=True)
     runner = make_runner(env, checkpoint)
 
     policy = runner.get_inference_policy(device=gs.device)
     obs, *_ = env.reset()
+    video_path = video_path or (checkpoint.replace(".pt", ".mp4") if checkpoint else "inference.mp4")
+    # rsl_rl's logger uploads every `*.mp4` under the run's log dir the first time it sees one,
+    # with no check that the writer has finished, and records the name so it never retries. A
+    # video recorded straight to its final path is therefore uploaded empty whenever the scan
+    # lands mid-write. Record outside the scanned tree and publish with an atomic rename.
+    final_video_path = FsPath(video_path)
+    record_dir = final_video_path.parent.parent / ".video_tmp"
+    record_dir.mkdir(parents=True, exist_ok=True)
+    record_path = record_dir / final_video_path.name
     rec = env.unwrapped.cameras["rec"]
-    rec.start_recording()
+    rec.start_recording(str(record_path), fps=1.0 / env.dt)
 
     # Optionally record per-step tactile sensor readings for offline animation.
     recorder = None
@@ -258,8 +314,9 @@ def save_video_from_checkpoint(
                 t += env.dt
                 recorder.record(t)
 
-    video_path = video_path or (checkpoint.replace(".pt", ".mp4") if checkpoint else "inference.mp4")
-    rec.stop_recording(video_path, fps=1.0 / env.dt)
+    rec.stop_recording()
+    final_video_path.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(record_path, final_video_path)
 
     if recorder is not None:
         saved = recorder.save(tactile_npz_path)
@@ -269,7 +326,9 @@ def save_video_from_checkpoint(
         env.close()
 
 
-def launch_video_from_checkpoint(config_path: str | FsPath, checkpoint: str, seconds: float = 10.0) -> None:
+def launch_video_from_checkpoint(
+    config_path: str | FsPath, checkpoint: str, seconds: float = 10.0, num_envs: int | None = None
+) -> None:
     """Launch checkpoint video recording in a subprocess so training can continue."""
     config_path = FsPath(config_path)
     checkpoint_path = FsPath(checkpoint)
@@ -280,6 +339,10 @@ def launch_video_from_checkpoint(config_path: str | FsPath, checkpoint: str, sec
             f"Skipping async checkpoint video: expected config file next to checkpoint at '{config_path}'"
         )
         return
+
+    if num_envs is None:
+        config = EdenRLConfig.load_from_file(str(config_path))
+        num_envs = len(config.scene_options.obj.grouped_entities or [config.scene_options.obj])
 
     script_path = FsPath(sys.argv[0])
     if not script_path.exists():
@@ -292,6 +355,7 @@ def launch_video_from_checkpoint(config_path: str | FsPath, checkpoint: str, sec
         f"--checkpoint={checkpoint}",
         f"--video_output={video_path}",
         f"--record_seconds={seconds}",
+        f"--num_eval_envs={num_envs}",
         "--cpu",
     ]
 
@@ -312,11 +376,12 @@ def save_video_from_runner(
     runner: OnPolicyRunner | DistillationRunner,
     video_path: str,
     seconds: float = 10.0,
+    num_envs: int = DEFAULT_NUM_EVAL_ENVS,
 ) -> None:
     """Save a video from an already-loaded runner without reloading checkpoint files."""
     print(f"Saving video from loaded runner: {video_path} ...")
     config._locked = False
-    config = position_camera_config(copy.deepcopy(config))
+    config = position_camera_config(set_eval_num_envs(copy.deepcopy(config), num_envs))
 
     env = RslRlVecEnvWrapper.from_config(config, show_viewer=False, eval_mode=True)
     if hasattr(runner.alg, "actor"):
@@ -325,8 +390,12 @@ def save_video_from_runner(
         runner.alg.student.reset()
     policy = runner.get_inference_policy(device=gs.device)
     obs, *_ = env.reset()
+    final_video_path = FsPath(video_path)
+    record_dir = final_video_path.parent.parent / ".video_tmp"
+    record_dir.mkdir(parents=True, exist_ok=True)
+    record_path = record_dir / final_video_path.name
     rec = env.unwrapped.cameras["rec"]
-    rec.start_recording()
+    rec.start_recording(str(record_path), fps=1.0 / env.dt)
 
     steps = int(seconds / env.dt)
     print(f"Running loaded policy for {seconds} seconds ({steps} steps)...")
@@ -336,7 +405,9 @@ def save_video_from_runner(
             obs, *_ = env.step(actions)
             rec.render_rgb()
 
-    rec.stop_recording(video_path, fps=1.0 / env.dt)
+    rec.stop_recording()
+    final_video_path.parent.mkdir(parents=True, exist_ok=True)
+    os.replace(record_path, final_video_path)
     if hasattr(runner.alg, "actor"):
         runner.alg.actor.reset()
     if hasattr(runner.alg, "student"):
@@ -371,6 +442,20 @@ def patch_on_policy_runner_to_save_video():
     OnPolicyRunner.save = new_save
 
 
+def sync_learning_rate(alg) -> None:
+    """Continue a restored optimizer at its trained learning rate.
+
+    ``load`` restores the optimizer's ``lr`` but leaves ``alg.learning_rate`` at the config value,
+    and the adaptive KL schedule writes ``alg.learning_rate`` back into every parameter group at
+    the first minibatch. A converged policy then takes its first steps at the initial rate, which
+    is enough to destroy it: an L5c lift checkpoint went from 96.7% to 28% settled goals in one
+    update.
+    """
+    groups = getattr(getattr(alg, "optimizer", None), "param_groups", None)
+    if groups and hasattr(alg, "learning_rate"):
+        alg.learning_rate = float(groups[0]["lr"])
+
+
 def make_runner(
     env: RslRlVecEnvWrapper,
     checkpoint: str | None = None,
@@ -384,11 +469,19 @@ def make_runner(
     """
     log_dir = log_dir if log_dir is not None else en.log_dir
 
+    # rsl_rl reads `enable_print` off the runner dict; Eden's runner options do not
+    # declare it, so it is set here rather than on the config.
+    env.runner_dict.setdefault("enable_print", False)
+
     if "distill" in env.runner_dict["class_name"].lower():
         runner_cls = DDPDistillationRunner if eden_dist.is_distributed() else DistillationRunner
     else:
         runner_cls = DDPOnPolicyRunner if eden_dist.is_distributed() else OnPolicyRunner
     runner = runner_cls(env, env.runner_dict, log_dir=log_dir, device=env.runner_dict["device"])
+
+    from smooth_checkpoint import install_smooth_runner_contract
+
+    install_smooth_runner_contract(runner, env)
 
     if checkpoint is None:
         checkpoint_path = None
@@ -398,7 +491,11 @@ def make_runner(
     load_kwargs = {"map_location": gs.device, "strict": False}
     loaded_checkpoint = False
     if checkpoint_path:
+        if "distill" in env.runner_dict["class_name"].lower():
+            from checkpoint_validation import validate_distillation_weights
+            validate_distillation_weights(runner, checkpoint_path)
         runner.load(checkpoint_path, **load_kwargs)
+        sync_learning_rate(runner.alg)
         print("Loaded checkpoint from:", checkpoint_path, load_kwargs)
         loaded_checkpoint = True
     if actor_checkpoint:
@@ -407,6 +504,14 @@ def make_runner(
             runner.load(actor_checkpoint, **actor_load_kwargs)
         else:
             loaded_dict = torch.load(actor_checkpoint, weights_only=False, map_location=load_kwargs["map_location"])
+            from smooth_checkpoint import warm_start_contract_error
+
+            reason = warm_start_contract_error(
+                (loaded_dict.get("infos") or {}).get("smooth_teacher_contract"),
+                getattr(runner, "smooth_teacher_contract", None),
+            )
+            if reason:
+                raise ValueError(f"Actor checkpoint cannot warm-start this runner: {reason}")
             actor_key = "actor_state_dict" if "actor_state_dict" in loaded_dict else "student_state_dict"
             actor_state_dict = loaded_dict[actor_key]
             removed_keys = []

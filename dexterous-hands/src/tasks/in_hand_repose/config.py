@@ -4,6 +4,11 @@ Based loosely on IsaacLab's Isaac-Repose-Cube-Allegro-v0 environment.
 Reference: https://github.com/isaac-sim/IsaacLab/blob/main/source/isaaclab_tasks/isaaclab_tasks/manager_based/manipulation/inhand/config/allegro_hand/allegro_env_cfg.py
 """
 
+import copy
+
+import object_wrench  # noqa: F401 — register opt-in smooth teacher terms
+import smooth_control  # noqa: F401
+
 import eden as en
 from eden.managers.modifiers.observations import GaussianNoise
 from eden.options import (
@@ -20,19 +25,17 @@ from eden.options import (
     SensorsOptions,
     TerminationManagerOptions,
 )
-from eden.options.learning.rsl_rl import (
-    RslRlBaseRunnerOptions,
-    RslRlDistillationAlgorithmOptions,
-    RslRlPpoAlgorithmOptions,
-)
+from eden.options.learning.rsl_rl import RslRlBaseRunnerOptions, RslRlPpoAlgorithmOptions
+from eden.tasks import TASK_REGISTRY
 from eden.terms import DoneTerm, MetricTerm, ObsTerm, RewardTerm
 from eden.utils.configs import EdenRLConfig
 from genesis import gs
 from genesis.utils.geom import euler_to_quat
 
-from entities.objects import OBJECTS_4CM_16
+from entities.objects import OBJECTS_4CM_16, OBJECTS_HORA_MIXED_11
+from models import RslRlDistillationAlgorithmOptions
 from optimization import DEFAULT_HYPERPARAM_RANGES
-from registry import HYPERPARAMS_REGISTRY, TASK_REGISTRY
+from registry import HYPERPARAMS_REGISTRY
 from shared_terms import (
     CONTROLLER_RANDOMIZATIONS,
     DECIMATION,
@@ -47,6 +50,7 @@ from shared_terms import (
     SetSampledBottomAlignedPos,
     TactileSensorRead,
     base_rot6d,
+    dofs_pos_limits_penalty,
     episode_reward_metric,
     goal_rot6d_diff,
     obj_below_height,
@@ -59,9 +63,11 @@ from shared_terms import (
 )
 from task_mods import (
     DexHandRslRlRunnerMod,
+    _make_options_ghost,
     ManipulationObjectMod,
     RobotHandWithPrivSensorsMod,
     TactileSensorsMod,
+    set_base_condition,
 )
 
 from .custom_terms import (
@@ -117,11 +123,24 @@ RND_CFG = {
 # `--tactile_encoder=tactile_cnn|tactile_convrnn` paired with
 # `--model=tac_mlp` (see src/model_config.py:TACTILE_ENCODER_CFGS).
 HAND_OFFSETS = {
-    "xhand1": (0.07, 0.0, -0.025),
-    "shadow": (0.06, 0.0, -0.02),
+    # Palm up as in in_fingers_rotate, but 4 cm closer: at -0.15 the object falls onto the
+    # fingertips and 27% roll off within 4 s of zero action, against 19% here (Wuji: 15%).
+    "allegro": (0.0, 0.0, -0.11),
     "sharpa": (0.07, -0.015, -0.02),
+    "wuji": (0.0, -0.06, -0.02),
     "default": (0.06, 0.0, -0.02),
 }
+HAND_EULERS = {
+    # Base +z (fingers) to world -y, +x (palm normal) to world +z.
+    "allegro": (90.0, -90.0, 0.0),
+    # Wuji's palm spans local X/Z and its fingers extend along local -Z.
+    # Rotating about X makes the palm horizontal and points the fingers toward
+    # an object on the root's world +Y side.
+    "wuji": (90.0, 0.0, 0.0),
+    "default": (0.0, -90.0, 0.0),
+}
+# The 4 cm set is too small for the Allegro; see OBJECT_SETS in in_fingers_rotate.
+OBJECT_SETS = {"allegro": OBJECTS_HORA_MIXED_11}
 
 
 class InHandReposeRobotMod(RobotHandWithPrivSensorsMod):
@@ -135,12 +154,22 @@ class InHandReposeRobotMod(RobotHandWithPrivSensorsMod):
             config.scene_options.vis_obj.surface = gs.surfaces.Plastic(opacity=0.5)
         else:
             config.scene_options.vis_obj.surface = obj_surface.model_copy(update={"opacity": 0.5})
-        config.scene_options.obj.scale = 0.04
+        # Grouped primitives carry absolute sizes and have no `scale`.
+        if hasattr(config.scene_options.obj, "scale"):
+            config.scene_options.obj.scale = 0.04
+        primitives = OBJECT_SETS.get(self.robot)
+        if primitives is not None:
+            config.scene_options.obj = config.scene_options.obj.model_copy(update={"grouped_entities": primitives})
+            ghosts = copy.deepcopy(primitives)
+            for variant in ghosts:
+                _make_options_ghost(variant)
+            config.scene_options.vis_obj = config.scene_options.vis_obj.model_copy(update={"grouped_entities": ghosts})
 
         offset = HAND_OFFSETS.get(self.robot, HAND_OFFSETS["default"])
+        euler = HAND_EULERS.get(self.robot, HAND_EULERS["default"])
         config.scene_options.robot.default_root_pos = tuple(OBJECT_POS[i] + offset[i] for i in range(3))
-        config.scene_options.robot.default_root_quat = euler_to_quat((0.0, -90.0, 0.0))
-        config.scene_options.robot.is_fixed_base = True
+        config.scene_options.robot.default_root_quat = euler_to_quat(euler)
+        set_base_condition(config.scene_options.robot, fixed=True)
         return config
 
 
@@ -162,7 +191,7 @@ HYPERPARAMS_REGISTRY.register(
     name="in_hand_repose",
     modifiers=[
         ManipulationObjectMod(obj="cube", entity_name="obj", add_vis_entity=True, primitives=OBJECTS_4CM_16),
-        InHandReposeRobotMod(robot="xhand1", priv_sensor_cfg_name="fingertips", track_link_idx="obj"),
+        InHandReposeRobotMod(robot="sharpa", priv_sensor_cfg_name="fingertips", track_link_idx="obj"),
         TactileSensorsMod(sensors="none", track_link_idx="obj"),
         DexHandRslRlRunnerMod(
             runner_cfg=RUNNER_CFG,
@@ -178,8 +207,10 @@ class InHandReposeConfig(EdenRLConfig):
     """
 
     env_options: EnvOptions = EnvOptions(
+        # Genesis keeps link mass, COM and inertia once for the whole batch unless this is
+        # set, and rejects the per-env writes the inertial randomization below performs.
+        batch_links_info=True,
         num_envs=8192,
-        num_eval_envs=16,
         env_spacing=(0.30, 0.25),
         episode_length_s=20.0,
         sim_dt=SIM_DT,
@@ -327,8 +358,8 @@ class InHandReposeConfig(EdenRLConfig):
         rotation_progress=OrientationProgressReward.configure(
             weight=0.2,
             command_name="goal_rot",
-            clip=(-15.0, 5.0),
-            negative_scale=-2.0,
+            clip=(-5.0, 5.0),
+            negative_scale=2.0,
         ),
         obj_force_penalty=ForceMagnitudePenalty.configure(
             weight=-5.0,
@@ -362,7 +393,7 @@ class InHandReposeConfig(EdenRLConfig):
             weight=-1e-5,
         ),
         joint_limits_penalty=RewardTerm.configure(
-            func=en.rewards.dofs_pos_limits,
+            func=dofs_pos_limits_penalty,
             weight=-20.0,
             params={"entity_name": "robot"},
         ),
@@ -416,15 +447,21 @@ class InHandReposeConfig(EdenRLConfig):
             range_y=(-0.02, 0.02),
             range_yaw=(-PI, PI),
         ),
+        # RESET, not STARTUP: a startup event fires once from `_load_managers`, so each env would
+        # hold one draw for the whole run. That makes the effective sample size `num_envs` rather
+        # than `num_envs * num_episodes`, and ties the privileged value to the env index, which an
+        # adaptation module can read off instead of learning to estimate it.
         obj_friction=RandomizeFrictionRatioWithObs.configure(
-            mode=en.EventMode.STARTUP,
+            mode=en.EventMode.RESET,
             obs_name="obj_friction",
             entity_name="obj",
             links_name="*",
-            friction_range=(0.3, 2.0),
+            # Starts at the hands' own 0.8: Genesis resolves a contact as `max(hand, object)`, so
+            # draws below the hand's friction are inert.
+            friction_range=(0.8, 2.0),
         ),
         obj_mass=RandomizeMassShiftWithObs.configure(
-            mode=en.EventMode.STARTUP,
+            mode=en.EventMode.RESET,
             obs_name="obj_mass",
             entity_name="obj",
             links_name="*",

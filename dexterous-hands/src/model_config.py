@@ -53,6 +53,11 @@ TACTILE_ENCODER_CFGS: dict[str, dict[str, Any]] = {
         "shared_per_sensor": False,
         "cnn": {"output_channels": [16, 32], "kernel_size": 3, "padding": "zeros"},
     },
+    "tactile_convgru": {
+        "kind": "tactile_convgru",
+        "output_dim": 32,
+        "convrnn": {"out_channels": 16, "ksize": 3, "layernorm": True},
+    },
     "tactile_convrnn": {
         "kind": "tactile_convrnn",
         "output_dim": 32,
@@ -68,6 +73,15 @@ TACTILE_ENCODER_CFGS: dict[str, dict[str, Any]] = {
         "output_dim": 32,
         "shared_per_sensor": False,
         "convrnn": {"out_channels": 16, "ksize": 3, "layernorm": True, "cell_type": "lstm"},
+    },
+    "tactile_convrnn_gru": {
+        # tactile_convrnn's structure with pt_tnn's ConvGRU cell, whose output is the hidden
+        # state rather than the Intersection cell's gated blend of the current frame. Changing
+        # only the cell separates the cell's suitability from the conv structure's.
+        "kind": "tactile_convrnn",
+        "output_dim": 32,
+        "shared_per_sensor": False,
+        "convrnn": {"out_channels": 16, "ksize": 3, "layernorm": True, "cell_type": "gru"},
     },
     "tactile_convrnn_big": {
         # Per-sensor convrnn with wider hidden channels -- capacity control vs

@@ -1,5 +1,9 @@
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+
+import yaml
 
 
 def get_asset_path(asset_name: str) -> str:
@@ -55,3 +59,30 @@ def resolve_entity_link(entity, link_name: str, *, fallback_link_names: tuple[st
     available_suffix = f" Available link names: {list(available_link_names)}." if available_link_names else ""
     requested = candidate_names[0] if candidate_names else link_name
     raise ValueError(f"Could not resolve link '{requested}'.{available_suffix}") from last_error
+
+
+@contextmanager
+def strip_config_section(config_path, section_name):
+    """Yield a path to ``config_path`` with one top-level section removed.
+
+    Yields the original path unchanged when there is no config or the section is
+    absent, and a temporary copy otherwise.
+    """
+    if not config_path or not str(config_path).lower().endswith((".yaml", ".yml")):
+        yield config_path
+        return
+
+    with open(config_path, "r") as f:
+        data = yaml.safe_load(f) or {}
+    if section_name not in data:
+        yield config_path
+        return
+
+    data.pop(section_name)
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tmp:
+        yaml.safe_dump(data, tmp)
+        tmp_path = tmp.name
+    try:
+        yield tmp_path
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)

@@ -50,6 +50,11 @@ class TaskViewerViser(ViserViewer):
         self.last_obs = None
         self._action_sliders: list = []
         self._status_text = None
+        self._selected_metric_env_idx = 0
+        self._metric_filter_text = "temp_diag_"
+        self._metric_summary_text = None
+        self._metric_value_rows: list = []
+        self._max_metric_rows = 16
 
         self.max_history = 1000
         self._reward_plot_names = self._reward_series_labels()
@@ -154,6 +159,37 @@ class TaskViewerViser(ViserViewer):
             *[np.array(list(self.reward_history_per_series[i])) for i in range(self._num_reward_series)],
         )
 
+    def _metric_snapshot(self, env_idx: int) -> dict[str, float]:
+        snapshot: dict[str, float] = {}
+        metric_manager = getattr(self.env, "metric_manager", None)
+        if metric_manager is not None:
+            for key, buf in metric_manager._step_metric.items():
+                snapshot[key] = float(buf[env_idx].item())
+
+        return snapshot
+
+    def _update_metric_display(self) -> None:
+        if self._metric_summary_text is None or not self._metric_value_rows:
+            return
+
+        env_idx = max(0, min(self._selected_metric_env_idx, self.env.num_envs - 1))
+        snapshot = self._metric_snapshot(env_idx)
+        metric_keys = sorted(snapshot)
+        prefix = self._metric_filter_text.strip()
+        if prefix:
+            metric_keys = [key for key in metric_keys if prefix in key]
+
+        self._metric_summary_text.value = (
+            f"env={env_idx} matches={len(metric_keys)} filter={prefix or '(all)'}"
+        )
+        shown_keys = metric_keys[: self._max_metric_rows]
+        for i, handle in enumerate(self._metric_value_rows):
+            if i < len(shown_keys):
+                key = shown_keys[i]
+                handle.value = f"{key}: {snapshot[key]:.6f}"
+            else:
+                handle.value = ""
+
     def _setup_gui(self):
         super()._setup_gui()
 
@@ -235,7 +271,39 @@ class TaskViewerViser(ViserViewer):
 
                 self._action_sliders.append(slider)
 
+        with self.server.gui.add_folder("Metrics"):
+            metric_env_slider = self.server.gui.add_slider(
+                "Metric Env",
+                min=0,
+                max=max(self.env.num_envs - 1, 0),
+                step=1,
+                initial_value=0,
+            )
+            metric_filter = self.server.gui.add_text(
+                "Metric Filter",
+                initial_value=self._metric_filter_text,
+            )
+            self._metric_summary_text = self.server.gui.add_text(
+                "Metric Summary",
+                initial_value="env=0 matches=0 filter=temp_diag_",
+            )
+            self._metric_value_rows = [
+                self.server.gui.add_text(f"Metric {i + 1}", initial_value="")
+                for i in range(self._max_metric_rows)
+            ]
+
+            @metric_env_slider.on_update
+            def _(_) -> None:
+                self._selected_metric_env_idx = int(metric_env_slider.value)
+                self._update_metric_display()
+
+            @metric_filter.on_update
+            def _(_) -> None:
+                self._metric_filter_text = metric_filter.value
+                self._update_metric_display()
+
         self._setup_reward_plot()
+        self._update_metric_display()
 
     def _set_action_sliders_disabled(self, disabled: bool) -> None:
         for slider in self._action_sliders:
@@ -280,6 +348,7 @@ class TaskViewerViser(ViserViewer):
 
         self._append_reward_plot_sample(rewards)
         self.update_info_display()
+        self._update_metric_display()
 
         if self.policy is not None and hasattr(self.policy, "reset"):
             self.policy.reset(dones)
@@ -298,6 +367,7 @@ class TaskViewerViser(ViserViewer):
         self.episode_reward = 0.0
         self._clear_reward_plot_history()
         self.update_info_display()
+        self._update_metric_display()
 
     def update_info_display(self) -> None:
         if self._status_text is not None:
@@ -344,7 +414,7 @@ def main():
     # Load task config
     config = get_task_config_from_args(args, upload_logs=False)
     if args.envs is not None:
-        config.env_options.num_eval_envs = args.envs
+        config.env_options.num_envs = args.envs
     config.env_options.background_color = (1.0, 1.0, 1.0)
 
     # Create environment

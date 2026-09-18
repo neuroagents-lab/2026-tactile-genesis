@@ -2,8 +2,7 @@
 
 Each tactile sensor type is described by a :class:`TactileSensorSpec`, shared by
 ``TactileSensorsMod`` (which builds ``SensorOptions``) and ``TactileSensorRead``
-(which reads + postprocesses sensor output and converts xhand1 hardware data to
-sim format). Adding a sensor type means adding one entry to ``TACTILE_SENSORS``
+(which reads and postprocesses simulated sensor output). Adding a sensor type means adding one entry to ``TACTILE_SENSORS``
 -- no ``if/else`` chains to touch.
 """
 
@@ -17,6 +16,11 @@ from typing import Any, Literal
 import genesis as gs
 import torch
 import yaml
+from eden.options import SensorOptions
+
+from sensor_compat import install_sensor_reset_fix
+
+install_sensor_reset_fix()
 
 # ============================ postprocess funcs ============================
 # Called right after ``sensor.read()``; map raw sensor output to a flat
@@ -189,26 +193,22 @@ def postprocess_agg_force(
 # Signature: (reading, *, device, threshold) -> (1, N) tensor.
 
 
-def _calc_pressure_tensor(reading: dict[str, Any], device: Any) -> torch.Tensor:
-    """Extract the aggregate fingertip force [fx, fy, fz] as a ``(1, 3)`` tensor."""
-    if "calc_pressure" not in reading:
-        raise RuntimeError("xhand1 fingertip reading is missing 'calc_pressure'.")
-    pressure = torch.as_tensor(reading["calc_pressure"], device=device, dtype=torch.float32).reshape(1, -1)
-    if pressure.shape[-1] != 3:
-        raise RuntimeError(f"Expected calc_pressure with 3 values [fx, fy, fz], got shape {tuple(pressure.shape)}.")
-    return pressure
+# ============================== sensor options =============================
 
 
-def xhand1_agg_force(reading: dict[str, Any], *, device: Any, threshold: float) -> torch.Tensor:
-    """Real XHand calc_pressure is already in the sim agg_force convention."""
-    return _calc_pressure_tensor(reading, device)
+class TactileSensorOptions(SensorOptions):
+    """Sensor options carrying the probe normals for sensor classes that drop them.
 
+    Parameters
+    ----------
+    tactile_probe_local_normal: list | None
+        Per-probe link-local normals, needed by the ``agg_force`` postprocess because
+        ``ContactDepthProbe`` has no probe-normal field of its own. Nested to whatever
+        shape the probe config has (flat ``(N, 3)`` or grid ``(rows, cols, 3)``); the
+        postprocess reshapes to ``(-1, 3)``.
+    """
 
-def xhand1_bool(reading: dict[str, Any], *, device: Any, threshold: float) -> torch.Tensor:
-    """Thresholded contact-pressure magnitude -> per-finger boolean."""
-    pressure = _calc_pressure_tensor(reading, device)
-    magnitude = torch.linalg.norm(pressure, dim=-1, keepdim=True)
-    return (magnitude > threshold).float()
+    tactile_probe_local_normal: list | None = None
 
 
 # ============================== sensor spec ================================
@@ -231,24 +231,14 @@ class TactileSensorSpec:
         type from ``conf/sensor/tactile_params.yaml``.
     needs_track_link : bool
         Point-cloud sensors require a tracked link to query geometry against.
-    supports_2d : bool
-        Whether a 2D (grid) probe layout is supported (probe sensors only).
-    noise_params : dict[str, Any]
-        Extra construction kwargs applied on top of ``params`` when the sensor
-        type is requested with a trailing ``/noisy`` flag (see
-        ``TactileSensorsMod``). Loaded per sensor type from
-        ``conf/sensor/tactile_params.yaml``. Empty (the default) means no noise
-        model, so ``/noisy`` is a no-op for that sensor type.
+    imperfections : dict
+        Named clean/mild/strong construction kwargs, in simulator output units.
     features_per_probe : int
         Dim of the per-probe (or per-link, for ``link_*``/``agg_force``) feature
         vector produced by ``postprocess``. Used by ``derive_tactile_layout`` to
         size grid-aware encoders.
     postprocess : Callable
         Maps raw ``sensor.read()`` output to a flat ``(num_envs, N)`` tensor.
-    xhand1_func : Callable | None
-        Converts one fingertip's xhand1 hardware reading dict (``calc_pressure``,
-        ``raw_pressure``, ``sensor_temperature``) to sim format; ``None`` if unsupported.
-
     The within-step substep reduction mode (median/none/last) is set on
     ``TactileSensorRead`` (and surfaced via the ``--temporal_reduction`` CLI arg
     on ``TactileSensorsMod``), not on the spec, since every postprocess function
@@ -260,54 +250,42 @@ class TactileSensorSpec:
     sensor_cls: type
     params: dict[str, Any]
     needs_track_link: bool = False
-    noise_params: dict[str, Any] = field(default_factory=dict)
+    imperfections: dict[str, dict[str, Any]] = field(default_factory=dict)
     features_per_probe: int = 1
     postprocess: Callable[..., torch.Tensor] = postprocess_generic
-    xhand1_func: Callable[..., torch.Tensor] | None = None
 
 
-# ============================= params loader ==============================
-# Per-sensor-type construction kwargs live in
-# ``conf/sensor/tactile_params.yaml`` (one block per sensor type, each with
-# ``params`` and optional ``noise_params``). ``noise_params`` are layered on
-# top of ``params`` when a sensor type is requested with a trailing ``/noisy``
-# flag. Editing magnitudes is a YAML-only change -- no code edits needed.
-
+# Sensor construction parameters and named imperfection profiles are shared by
+# task construction and experiment preflight. Missing profiles are errors.
 _PARAMS_YAML_PATH = Path(__file__).resolve().parents[1] / "conf" / "sensor" / "tactile_params.yaml"
-
-
-def _load_sensor_params() -> dict[str, dict[str, dict[str, Any]]]:
-    """Load ``{sensor_type: {"params": {...}, "noise_params": {...}}}`` from yaml.
-
-    Returns an empty mapping if the file is missing, so missing config simply
-    turns the ``/noisy`` flag into a no-op and leaves base ``params`` empty
-    rather than breaking config builds. Top-level keys starting with ``_`` are
-    treated as anchor holders and skipped.
-    """
-    if not _PARAMS_YAML_PATH.is_file():
-        return {}
-    with open(_PARAMS_YAML_PATH, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    # dict(v) detaches each block (YAML aliases share one object across keys).
-    return {
-        str(k): {
-            "params": dict(v.get("params") or {}),
-            "noise_params": dict(v.get("noise_params") or {}),
-        }
-        for k, v in data.items()
-        if isinstance(v, dict) and not str(k).startswith("_")
-    }
-
-
-_SENSOR_PARAMS: dict[str, dict[str, dict[str, Any]]] = _load_sensor_params()
+_SENSOR_PARAMS = yaml.safe_load(_PARAMS_YAML_PATH.read_text())
 
 
 def _params(name: str) -> dict[str, Any]:
-    return dict(_SENSOR_PARAMS.get(name, {}).get("params", {}))
+    return dict(_SENSOR_PARAMS[name]["params"])
 
 
-def _noise(name: str) -> dict[str, Any]:
-    return dict(_SENSOR_PARAMS.get(name, {}).get("noise_params", {}))
+def _profiles(name: str) -> dict[str, dict[str, Any]]:
+    return {level: dict(params) for level, params in _SENSOR_PARAMS[name]["imperfections"].items()}
+
+
+def imperfection_params(sensor_type: str, level: str) -> dict[str, Any]:
+    try:
+        return dict(TACTILE_SENSORS[sensor_type].imperfections[level])
+    except KeyError as exc:
+        raise ValueError(f"Unknown tactile modality/profile: {sensor_type}/{level}") from exc
+
+
+def probe_imperfection_params(sensor_type: str, level: str, count: int) -> dict[str, Any]:
+    """Separate N and N m channels in Genesis's [all forces, all torques] cache."""
+    params = imperfection_params(sensor_type, level)
+    length = _SENSOR_PARAMS[sensor_type].get("torque_reference_length_m")
+    if length is not None:
+        for key in ("noise", "bias", "random_walk", "resolution"):
+            if key in params:
+                value = params[key]
+                params[key] = [value] * (3 * count) + [value * length] * (3 * count)
+    return params
 
 
 TACTILE_SENSORS: dict[str, TactileSensorSpec] = {
@@ -316,7 +294,7 @@ TACTILE_SENSORS: dict[str, TactileSensorSpec] = {
         placement="link",
         sensor_cls=gs.sensors.Contact,
         params=_params("link_bool"),
-        noise_params=_noise("link_bool"),
+        imperfections=_profiles("link_bool"),
         features_per_probe=1,
     ),
     "link_force": TactileSensorSpec(
@@ -324,7 +302,7 @@ TACTILE_SENSORS: dict[str, TactileSensorSpec] = {
         placement="link",
         sensor_cls=gs.sensors.ContactForce,
         params=_params("link_force"),
-        noise_params=_noise("link_force"),
+        imperfections=_profiles("link_force"),
         features_per_probe=3,
     ),
     "bool": TactileSensorSpec(
@@ -332,16 +310,15 @@ TACTILE_SENSORS: dict[str, TactileSensorSpec] = {
         placement="probes",
         sensor_cls=gs.sensors.ContactProbe,
         params=_params("bool"),
-        noise_params=_noise("bool"),
+        imperfections=_profiles("bool"),
         features_per_probe=1,
-        xhand1_func=xhand1_bool,
     ),
     "depth": TactileSensorSpec(
         name="depth",
         placement="probes",
         sensor_cls=gs.sensors.ContactDepthProbe,
         params=_params("depth"),
-        noise_params=_noise("depth"),
+        imperfections=_profiles("depth"),
         features_per_probe=1,
     ),
     "agg_bool": TactileSensorSpec(
@@ -349,33 +326,31 @@ TACTILE_SENSORS: dict[str, TactileSensorSpec] = {
         placement="probes",
         sensor_cls=gs.sensors.ContactProbe,
         params=_params("agg_bool"),
-        noise_params=_noise("agg_bool"),
+        imperfections=_profiles("agg_bool"),
         # postprocess collapses every probe into a single per-link bit; with
         # temporal_reduction='none' the H substep bits are kept and concatenated,
         # producing H features per link.
         features_per_probe=1,
         postprocess=postprocess_agg_bool,
-        xhand1_func=xhand1_bool,
     ),
     "agg_force": TactileSensorSpec(
         name="agg_force",
         placement="probes",
         sensor_cls=gs.sensors.ContactDepthProbe,
         params=_params("agg_force"),
-        noise_params=_noise("agg_force"),
+        imperfections=_profiles("agg_force"),
         # postprocess collapses every probe into a single per-link [fx, fy, fz];
         # with temporal_reduction='none' the H substep [fx, fy, fz]s are kept and
         # concatenated, producing 3*H features per link.
         features_per_probe=3,
         postprocess=postprocess_agg_force,
-        xhand1_func=xhand1_agg_force,
     ),
     "force": TactileSensorSpec(
         name="force",
         placement="probes",
         sensor_cls=gs.sensors.KinematicTaxel,
         params=_params("force"),
-        noise_params=_noise("force"),
+        imperfections=_profiles("force"),
         features_per_probe=3,
         postprocess=postprocess_force,
     ),
@@ -384,7 +359,7 @@ TACTILE_SENSORS: dict[str, TactileSensorSpec] = {
         placement="probes",
         sensor_cls=gs.sensors.KinematicTaxel,
         params=_params("force_torque"),
-        noise_params=_noise("force_torque"),
+        imperfections=_profiles("force_torque"),
         # Raw KinematicTaxel read flattens to [fx, fy, fz, tx, ty, tz] per probe.
         features_per_probe=6,
     ),
@@ -394,7 +369,7 @@ TACTILE_SENSORS: dict[str, TactileSensorSpec] = {
         sensor_cls=gs.sensors.ProximityTaxel,
         params=_params("proximity"),
         needs_track_link=True,
-        noise_params=_noise("proximity"),
+        imperfections=_profiles("proximity"),
         # ProximityTaxelData is (force, torque); postprocess_generic concats both
         # -> 6 features per probe, matching force_torque.
         features_per_probe=6,
@@ -405,7 +380,7 @@ TACTILE_SENSORS: dict[str, TactileSensorSpec] = {
         sensor_cls=gs.sensors.ElastomerTaxel,
         params=_params("elastomer"),
         needs_track_link=True,
-        noise_params=_noise("elastomer"),
+        imperfections=_profiles("elastomer"),
         features_per_probe=3,
     ),
 }

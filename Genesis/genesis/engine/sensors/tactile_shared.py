@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 import genesis as gs
 import genesis.utils.geom as gu
+from genesis.options.sensors.options import ProbesWithNormalSensorOptionsMixin
 from genesis.utils.misc import concat_with_tensor, gaussian_crosstalk_kernel, make_tensor_field
 
 if TYPE_CHECKING:
@@ -30,7 +31,7 @@ def next_pow2(n: int) -> int:
     return p
 
 
-# ============================ BVH helpers (shared by point-cloud and triangle-mesh sensors) ============================
+# ==================== BVH helpers (shared by point-cloud and triangle-mesh sensors) ====================
 
 
 BVH_LEAF_SIZE = 8
@@ -68,11 +69,7 @@ def get_mesh_geom_chunks(link, prefer_visual: bool) -> list[tuple[object, np.nda
 
 
 def build_static_chunk_bvh(
-    centroids: np.ndarray,
-    aabb_mins: np.ndarray,
-    aabb_maxs: np.ndarray,
-    global_rows: np.ndarray,
-    leaf_size: int,
+    centroids: np.ndarray, aabb_mins: np.ndarray, aabb_maxs: np.ndarray, global_rows: np.ndarray, leaf_size: int
 ) -> tuple[np.ndarray, ...]:
     """
     Median-split AABB BVH over a static set of elements (points, triangles, etc.) in link-local frame.
@@ -153,15 +150,16 @@ def build_static_chunk_bvh(
 
 
 @qd.func
-def func_vec3_at(values: qd.types.ndarray(), i: int) -> qd.types.vector(3):
+def func_vec3_at(i: int, values: qd.types.ndarray()) -> qd.types.vector(3):
     return qd.Vector([values[i, 0], values[i, 1], values[i, 2]], dt=float)
 
 
 @qd.func
 def func_sphere_intersects_aabb(center, radius_sq, bmin, bmax):  # -> bool
     """
-    Squared-distance sphere-vs-AABB test: True iff the closest AABB point to ``center`` is within
-    ``radius_sq``. Reused as a closest-point cull by passing ``radius_sq = current_best_dist_sq``.
+    Squared-distance sphere-vs-AABB test: True iff the closest AABB point to ``center`` is within ``radius_sq``.
+
+    Reused as a closest-point cull by passing ``radius_sq = current_best_dist_sq``.
     """
     d_sq = gs.qd_float(0.0)
     for k in qd.static(range(3)):
@@ -190,6 +188,28 @@ def func_aabb_intersects_aabb(amin, amax, bmin, bmax):  # -> bool
         and amin[2] <= bmax[2]
         and amax[2] >= bmin[2]
     )
+
+
+@dataclass(eq=True, kw_only=False, frozen=True)
+class ChunkedBVHData:
+    """
+    Bundle of the flat ``BVHMetadata`` scaffolding tensors passed to a traversal kernel as one argument.
+
+    See ``BVHMetadata`` for the field semantics. Element payload tables (``tri_verts``, point-cloud
+    positions, ...) stay separate kernel arguments because they differ per sensor class.
+    """
+
+    sensor_chunk_start: qd.types.ndarray()
+    sensor_chunk_count: qd.types.ndarray()
+    chunk_link_idx: qd.types.ndarray()
+    chunk_node_start: qd.types.ndarray()
+    node_min: qd.types.ndarray()
+    node_max: qd.types.ndarray()
+    node_left: qd.types.ndarray()
+    node_right: qd.types.ndarray()
+    node_leaf_start: qd.types.ndarray()
+    node_leaf_count: qd.types.ndarray()
+    leaf_elem_idx: qd.types.ndarray()
 
 
 @dataclass
@@ -226,6 +246,30 @@ class BVHMetadata:
     node_leaf_count: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: gs.tc_int)
     leaf_elem_idx: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: gs.tc_int)
 
+    # Cached scaffolding bundle for kernel calls, built once on first use (the BVH is static after scene init).
+    _kernel_bvh: "ChunkedBVHData | None" = field(default=None, init=False, compare=False, repr=False)
+
+    @property
+    def kernel_bvh(self) -> ChunkedBVHData:
+        """
+        The scaffolding fields bundled into a single ``ChunkedBVHData`` traversal-kernel argument.
+        """
+        if self._kernel_bvh is None:
+            self._kernel_bvh = ChunkedBVHData(
+                sensor_chunk_start=self.sensor_chunk_start,
+                sensor_chunk_count=self.sensor_chunk_count,
+                chunk_link_idx=self.chunk_link_idx,
+                chunk_node_start=self.chunk_node_start,
+                node_min=self.node_min,
+                node_max=self.node_max,
+                node_left=self.node_left,
+                node_right=self.node_right,
+                node_leaf_start=self.node_leaf_start,
+                node_leaf_count=self.node_leaf_count,
+                leaf_elem_idx=self.leaf_elem_idx,
+            )
+        return self._kernel_bvh
+
 
 # ============================ FFT helpers ============================
 
@@ -235,7 +279,7 @@ class GridFFTConvMetadataMixin:
     """
     Shared per-sensor-class state for the per-grid 2D-FFT convolution passes.
 
-    Parameters
+    Attributes
     ----------
     grid_fft_meta : list of NamedTuple
         Per-grid-FFT-sensor metadata records. The leading 5 fields are always
@@ -273,8 +317,6 @@ def register_grid_fft_sensor(
 
     Parameters
     ----------
-    metadata : GridFFTConvMetadataMixin
-        Shared per-sensor-class FFT state to register into and (re)build.
     meta_entry : NamedTuple
         Metadata record appended to ``grid_fft_meta``; its leading 5 fields must be
         ``(sensor_idx, g_ny, g_nx, probe_start, cache_start)``, followed by any sensor-specific kernel params.
@@ -288,8 +330,6 @@ def register_grid_fft_sensor(
     n_buffer_channels : int
         When ``> 0``, allocate a 5D ``(B, n_grid, n_buffer_channels, ny, nx)`` per-step buffer; else a 4D
         ``(B, n_grid, ny, nx)`` one.
-    batch_size : int
-        Number of environments ``B``; the leading dimension of the per-step buffer.
     """
     metadata.grid_fft_meta.append(meta_entry)
     cur = metadata.grid_fft_max_n
@@ -502,12 +542,13 @@ def resolve_contact_depth_query(metadata: ContactDepthQueryMetadataMixin, mode: 
 
 class ContactDepthQuerySensorMixin:
     """
-    Sensor-side counterpart to ``ContactDepthQueryMetadataMixin``. Its ``build()`` resolves the class-wide
-    contact-depth backend (raising if this class's sensors disagree) and activates only the chosen backend: the
-    shared ``RaycastContext`` BVH in raycast mode, else the collider SDF. Mixing this in (alongside the metadata
-    mixin) means subclasses get the resolution from the super-``build()`` chain and need not call
-    ``resolve_contact_depth_query`` themselves. Requires ``_shared_metadata``, ``_options.contact_depth_query``, and
-    a ``_shared_context`` ``RaycastContext``.
+    Sensor-side counterpart to ``ContactDepthQueryMetadataMixin``.
+
+    Its ``build()`` resolves the class-wide contact-depth backend (raising if this class's sensors disagree) and
+    activates only the chosen backend: the shared ``RaycastContext`` BVH in raycast mode, else the collider SDF.
+    Mixing this in (alongside the metadata mixin) means subclasses get the resolution from the super-``build()`` chain
+    and need not call ``resolve_contact_depth_query`` themselves. Requires ``_shared_metadata``,
+    ``_options.contact_depth_query``, and a ``_shared_context`` ``RaycastContext``.
     """
 
     def build(self):
@@ -549,7 +590,7 @@ class ViscoelasticHysteresisMixin(Generic[ViscoelasticHysteresisSharedMetadataT]
         x_prev <- x
 
     After a step input from 0 to X the output jumps to ``X * (1 + strength)`` and decays back to ``X`` with time
-    constant ``tau``. On cyclic input the output overshoots on rising edges and undershoots on falling edges,
+    constant ``tau``. On cyclic input the output overshoots on rising edges and undershoots on falling edges.
     """
 
     _shared_metadata: ViscoelasticHysteresisSharedMetadataT
@@ -576,10 +617,7 @@ class ViscoelasticHysteresisMixin(Generic[ViscoelasticHysteresisSharedMetadataT]
 
     @classmethod
     def reset(
-        cls,
-        shared_metadata: ViscoelasticHysteresisSharedMetadataT,
-        shared_ground_truth_cache: torch.Tensor,
-        envs_idx,
+        cls, shared_metadata: ViscoelasticHysteresisSharedMetadataT, shared_ground_truth_cache: torch.Tensor, envs_idx
     ):
         super().reset(shared_metadata, shared_ground_truth_cache, envs_idx)
         if shared_metadata.viscoelastic_xi.numel() > 0:
@@ -772,19 +810,19 @@ class SpatialCrosstalkMixin(Generic[SpatialCrosstalkSharedMetadataT]):
     Adds grid spatial crosstalk to a taxel sensor on the measured branch.
 
     The sensor populates ``_grid_normal`` / ``_grid_spacing`` / ``_use_grid_crosstalk`` in ``__init__`` (via
-    ``_setup_crosstalk_grid``) and calls ``_register_crosstalk`` in ``build()`` when crosstalk is enabled. Must come
-    BEFORE ``SimpleSensor`` and AFTER ``ViscoelasticHysteresisMixin`` in the MRO so the data flow is kernel output
-    -> crosstalk -> hysteresis -> hardware imperfections.
+    ``_setup_crosstalk_grid``) and calls ``_register_crosstalk`` in ``build()`` when crosstalk is enabled.
     """
 
     _shared_metadata: SpatialCrosstalkSharedMetadataT
 
-    def _setup_crosstalk_grid(self, options, sensor_name: str) -> None:
+    def _setup_crosstalk_grid(self, options) -> None:
         """Resolve the grid frame for crosstalk and validate the grid requirement; sets the ``_grid_*`` attributes."""
+        sensor_name = type(self).__name__
         is_grid = len(self._probe_layout_shape) == 2
         # Sensors without a per-probe normal (KinematicTaxel) pass None so the grid plane normal is derived from the
         # layout geometry; ProximityTaxel and the elastomer FFT path pass their explicit probe_local_normal.
-        probe_normals = getattr(options, "probe_local_normal", None)
+        has_normal = isinstance(options, ProbesWithNormalSensorOptionsMixin)
+        probe_normals = options.probe_local_normal if has_normal else None
         _, _, use_grid, is_regular, grid_normal, _, _, grid_spacing = normalize_grid_probe_layout(
             np.asarray(options.probe_local_pos, dtype=gs.np_float),
             None if probe_normals is None else np.asarray(probe_normals, dtype=gs.np_float),
@@ -793,7 +831,7 @@ class SpatialCrosstalkMixin(Generic[SpatialCrosstalkSharedMetadataT]):
         self._use_grid_crosstalk = use_grid
         self._grid_normal = torch.tensor(grid_normal, dtype=gs.tc_float, device=gs.device)
         self._grid_spacing = torch.tensor(grid_spacing, dtype=gs.tc_float, device=gs.device)
-        if options.crosstalk_enabled:
+        if options.is_crosstalk_enabled:
             if not use_grid:
                 gs.raise_exception(
                     f"{sensor_name} crosstalk requires a 2D grid-shaped probe_local_pos (shape (ny, nx, 3) with "

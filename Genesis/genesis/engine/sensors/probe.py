@@ -49,16 +49,18 @@ class ProbeSensorMetadataMixin:
     probe_gains: torch.Tensor = make_tensor_field((0, 0))
     probe_gain_resample_low: torch.Tensor = make_tensor_field((0,))
     probe_gain_resample_high: torch.Tensor = make_tensor_field((0,))
-    probe_has_gain_resample: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: gs.tc_bool)
+    # The mask tensors below live on the torch side only, as conditions for torch.where, which requires torch.bool;
+    # gs.tc_bool maps to torch.int32 on Apple Metal for quadrants interop.
+    probe_has_gain_resample: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: torch.bool)
     any_gain_resample: bool = False
 
-    dead_taxel_mask: torch.Tensor = make_tensor_field((0, 0), dtype_factory=lambda: gs.tc_bool)
+    dead_taxel_mask: torch.Tensor = make_tensor_field((0, 0), dtype_factory=lambda: torch.bool)
     dead_taxel_values: torch.Tensor = make_tensor_field((0, 0))
     dead_taxel_probability: torch.Tensor = make_tensor_field((0,))
     dead_taxel_value_low: torch.Tensor = make_tensor_field((0,))
     dead_taxel_value_high: torch.Tensor = make_tensor_field((0,))
     any_dead_taxel: bool = False
-    dead_mask_per_col: torch.Tensor = make_tensor_field((0, 0), dtype_factory=lambda: gs.tc_bool)
+    dead_mask_per_col: torch.Tensor = make_tensor_field((0, 0), dtype_factory=lambda: torch.bool)
     dead_values_per_col: torch.Tensor = make_tensor_field((0, 0))
     dead_dirty: bool = True
     cache_col_probe_idx: torch.Tensor = make_tensor_field((0,), dtype_factory=lambda: torch.long)
@@ -72,21 +74,10 @@ def get_measured_bufs(
     shared_metadata: "ProbeSensorMetadataMixin",
     current_ground_truth_data_T: torch.Tensor,
     measured_data_timeline: "TensorRingBuffer",
-    zero: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(measured_ring_slot, measured_scratch_T)`` for a probe sensor's update kernel.
-
-    ``zero=True`` (default) zeroes the GT buffer and the measured ring slot first, so a kernel
-    that only writes the columns of *active* probes/envs leaves the rest at zero (point-cloud
-    and surface-distance rely on this). Pass ``zero=False`` only when the caller's kernel
-    provably overwrites *every* cache column for *every* env (the kinematic / contact-depth
-    taxel kernels write all probes' force/torque or depth, fillers included) — then the two
-    full ``(cache_size, B)`` ``zero_()`` passes are dead work and dominate at high taxel counts.
-    """
+    current_ground_truth_data_T.zero_()
     measured_slot = measured_data_timeline.at(0, copy=False)
-    if zero:
-        current_ground_truth_data_T.zero_()
-        measured_slot.zero_()
+    measured_slot.zero_()
     if shared_metadata.measured_scratch_T.shape != current_ground_truth_data_T.shape:
         shared_metadata.measured_scratch_T = torch.empty_like(current_ground_truth_data_T)
     return measured_slot, shared_metadata.measured_scratch_T
@@ -106,9 +97,7 @@ class ProbeSensorMixin(Generic[ProbeSensorSharedMetadataT]):
         shared_metadata,
         manager: "SensorManager",
     ):
-        # `_get_return_format` runs inside `super().__init__`, so `_probe_local_pos` / `_n_probes` /
-        # `_probe_layout_shape` must already be set. ``_probe_layout_shape`` is the input layout sans the trailing
-        # ``xyz`` axis: ``(N,)`` for a flat probe list or ``(M, N)`` for a 2D grid. Probe-axis storage is flat.
+        # `_get_return_format` runs inside `super().__init__`, so the probe layout fields must be set first.
         raw_pos = torch.tensor(options.probe_local_pos, dtype=gs.tc_float, device=gs.device)
         self._probe_layout_shape = raw_pos.shape[:-1]
         self._n_probes = int(np.prod(self._probe_layout_shape))
@@ -162,7 +151,7 @@ class ProbeSensorMixin(Generic[ProbeSensorSharedMetadataT]):
         is_tactile = isinstance(opts, TactileProbeSensorOptionsMixin)
         # Initial per-probe gain (probe_gain may be scalar or per-probe array).
         gain_value = opts.probe_gain if is_tactile else 1.0
-        if isinstance(gain_value, float) or isinstance(gain_value, int):
+        if isinstance(gain_value, (int, float)):
             init_gain = torch.full((B, self._n_probes), float(gain_value), dtype=gs.tc_float, device=gs.device)
             if float(gain_value) != 1.0:
                 self._shared_metadata.has_any_probe_gain = True
@@ -204,7 +193,7 @@ class ProbeSensorMixin(Generic[ProbeSensorSharedMetadataT]):
         )
         self._shared_metadata.probe_has_gain_resample = concat_with_tensor(
             self._shared_metadata.probe_has_gain_resample,
-            torch.full((self._n_probes,), has_resample, dtype=gs.tc_bool, device=gs.device),
+            torch.full((self._n_probes,), has_resample, dtype=torch.bool, device=gs.device),
             expand=(self._n_probes,),
         )
 
@@ -229,9 +218,8 @@ class ProbeSensorMixin(Generic[ProbeSensorSharedMetadataT]):
         )
         if dead_prob > 0.0:
             self._shared_metadata.any_dead_taxel = True
-        # Allocate / extend the per-(env, probe) dead buffers to the new total probe count.
         self._shared_metadata.dead_taxel_mask = torch.zeros(
-            (B, self._shared_metadata.total_n_probes), dtype=gs.tc_bool, device=gs.device
+            (B, self._shared_metadata.total_n_probes), dtype=torch.bool, device=gs.device
         )
         self._shared_metadata.dead_taxel_values = torch.zeros(
             (B, self._shared_metadata.total_n_probes), dtype=gs.tc_float, device=gs.device
@@ -436,8 +424,10 @@ class ProbeSensorMixin(Generic[ProbeSensorSharedMetadataT]):
         color_groups_fn: Callable[[list[int] | None], list[tuple]] | None = None,
     ) -> tuple[list[int] | None, int, np.ndarray | None]:
         """
-        Generic per-probe debug renderer. Clears prior debug objects, then for each provided color group draws the
-        two-sphere marker (small opaque center + translucent outer sensing sphere) on the selected probe positions.
+        Generic per-probe debug renderer.
+
+        Clears prior debug objects, then for each provided color group draws the two-sphere marker (small opaque
+        center + translucent outer sensing sphere) on the selected probe positions.
 
         ``color_groups_fn(envs_idx)`` returns a list of ``(rgb, mask)`` pairs, where ``rgb`` is a length-3 sequence
         and ``mask`` is a flat ``(n_debug_envs * n_probes,)`` bool array (or tensor castable to bool) selecting
@@ -455,20 +445,20 @@ class ProbeSensorMixin(Generic[ProbeSensorSharedMetadataT]):
         probe_start = int(self._shared_metadata.sensor_probe_start[self._idx].item())
         probe_slice = slice(probe_start, probe_start + self._n_probes)
         n_tile = max(n_debug_envs, 1)
-        all_radii = np.tile(tensor_to_array(self._shared_metadata.probe_radii[probe_slice]).reshape(-1), n_tile)
-        all_noise = np.tile(tensor_to_array(self._shared_metadata.probe_radii_noise[probe_slice]).reshape(-1), n_tile)
+        radii_tiled = np.tile(tensor_to_array(self._shared_metadata.probe_radii[probe_slice]).reshape(-1), n_tile)
+        noise_tiled = np.tile(tensor_to_array(self._shared_metadata.probe_radii_noise[probe_slice]).reshape(-1), n_tile)
         if color_groups_fn is None:
             groups = [(self._options.debug_probe_color, np.ones(probe_world.shape[0], dtype=bool))]
         else:
             groups = color_groups_fn(envs_idx)
         for rgb, mask in groups:
-            mask_arr = np.asarray(tensor_to_array(mask), dtype=bool).reshape(-1)
+            mask_arr = tensor_to_array(mask, dtype=bool).reshape(-1)
             (probes_idx,) = np.nonzero(mask_arr)
             if probes_idx.size == 0:
                 continue
             self._debug_objects.extend(
                 self._draw_probe_spheres(
-                    context, probe_world[probes_idx], rgb, all_radii[probes_idx], all_noise[probes_idx]
+                    context, probe_world[probes_idx], rgb, radii_tiled[probes_idx], noise_tiled[probes_idx]
                 )
             )
         return envs_idx, n_debug_envs, env_offsets
@@ -478,12 +468,13 @@ class ProbeSensorMixin(Generic[ProbeSensorSharedMetadataT]):
     ) -> Callable[[list[int] | None], list[tuple]]:
         """
         Build a ``color_groups_fn`` for the common tactile split: not-in-contact probes get ``debug_probe_color``
-        and in-contact probes get ``debug_contact_color``. The sensor's options must expose
-        ``debug_contact_color`` (i.e. inherit ``TactileProbeSensorOptionsMixin``).
+        and in-contact probes get ``debug_contact_color``.
+
+        The sensor's options must expose ``debug_contact_color`` (i.e. inherit ``TactileProbeSensorOptionsMixin``).
         """
 
         def fn(envs_idx):
-            is_contact = np.asarray(tensor_to_array(get_is_contact_flat(envs_idx)), dtype=bool).reshape(-1)
+            is_contact = tensor_to_array(get_is_contact_flat(envs_idx), dtype=bool).reshape(-1)
             return [
                 (self._options.debug_probe_color, ~is_contact),
                 (self._options.debug_contact_color, is_contact),

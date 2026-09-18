@@ -20,6 +20,7 @@ from genesis.typing import (
 )
 
 from .options import (
+    ContactFilterOptionsMixin,
     ProbeSensorOptionsMixin,
     ProbesWithNormalSensorOptionsMixin,
     RigidSensorOptionsMixin,
@@ -82,10 +83,12 @@ class ViscoelasticHysteresisOptionsMixin(SensorOptions[SensorT]):
 
 def _validate_crosstalk_kernel(kernel) -> None:
     """
-    Validate an explicit crosstalk kernel: 2D ``(N, M)`` or 3D ``(G, N, M)`` with ``G`` in {1, 2, 3}, odd spatial
-    dims (center tap), and finite entries. The conservation (sum ~ 1) check is a build-time warning in
-    ``tactile_shared.build_crosstalk_kernels`` (where the logger is available); the self tap is intentionally allowed
-    to be < 1, which is how a conservative kernel shares a peak with its neighbors.
+    Validate an explicit crosstalk kernel: 2D ``(N, M)`` or 3D ``(G, N, M)`` with ``G`` in {1, 2, 3}, odd spatial dims
+    (center tap), and finite entries.
+
+    The conservation (sum ~ 1) check is a build-time warning in ``tactile_shared.build_crosstalk_kernels`` (where the
+    logger is available); the self tap is intentionally allowed to be < 1, which is how a conservative kernel shares a
+    peak with its neighbors.
     """
     arr = np.asarray(kernel, dtype=float)
     if arr.ndim not in (2, 3):
@@ -102,8 +105,10 @@ def _validate_crosstalk_kernel(kernel) -> None:
 class SpatialCrosstalkOptionsMixin(SensorOptions[SensorT]):
     """
     Grid spatial crosstalk applied on the measured branch: each taxel's force/torque bleeds onto its grid neighbors,
-    modeling mechanical coupling through the sensor's compliant layer. Requires a 2D grid ``probe_local_pos`` (shape
-    ``(ny, nx, 3)`` with non-degenerate spacing); a 0-radius filler probe stays zero.
+    modeling mechanical coupling through the sensor's compliant layer.
+
+    Requires a 2D grid ``probe_local_pos`` (shape ``(ny, nx, 3)`` with non-degenerate spacing); a 0-radius filler probe
+    stays zero.
 
     Configure it one of two ways. A **Gaussian** blur via ``crosstalk_strength`` + ``crosstalk_sigma`` (one isotropic
     kernel on all 6 force/torque channels). Or an **explicit kernel** via ``crosstalk_kernel`` -- a measured
@@ -133,7 +138,7 @@ class SpatialCrosstalkOptionsMixin(SensorOptions[SensorT]):
     crosstalk_kernel: Any | None = None
 
     @property
-    def crosstalk_enabled(self) -> bool:
+    def is_crosstalk_enabled(self) -> bool:
         return self.crosstalk_strength > 0.0 or self.crosstalk_kernel is not None
 
     def model_post_init(self, context: Any) -> None:
@@ -208,6 +213,8 @@ class TactileProbeSensorOptionsMixin(ProbeSensorOptionsMixin[SensorT]):
 
 class PointCloudTactileSensorMixin(TactileProbeSensorOptionsMixin[SensorT]):
     """
+    Options mixin for tactile sensors that sample a point cloud from tracked link meshes.
+
     Parameters
     ----------
     track_link_idx : array-like[int]
@@ -235,11 +242,12 @@ class PointCloudTactileSensorMixin(TactileProbeSensorOptionsMixin[SensorT]):
 
 class ContactHysteresisOptionsMixin(SensorOptions[SensorT]):
     """
-    Schmitt-trigger contact gate shared by the stateful tactile sensors, in penetration-depth units (meters,
-    backend-agnostic -- both the ``"sdf"`` and ``"raycast"`` contact-depth backends produce the same depth): the
-    gate latches ON when depth >= ``contact_threshold`` and releases when depth <= ``release_threshold``. The band between
-    them suppresses chatter. What the gate controls is sensor-specific (ContactProbe: the boolean output;
-    ElastomerTaxel: the shear anchor state).
+    Schmitt-trigger contact gate shared by the stateful tactile sensors, in penetration-depth units.
+
+    Depth is in meters and backend-agnostic (both the ``"sdf"`` and ``"raycast"`` contact-depth backends produce the
+    same depth): the gate latches ON when depth >= ``contact_threshold`` and releases when depth <=
+    ``release_threshold``, and the band between them suppresses chatter. What the gate controls is sensor-specific
+    (ContactProbe: the boolean output; ElastomerTaxel: the shear anchor state).
 
     Parameters
     ----------
@@ -263,7 +271,7 @@ class ContactHysteresisOptionsMixin(SensorOptions[SensorT]):
 
 
 class ContactProbe(
-    RigidSensorOptionsMixin["ContactProbeSensor"],
+    ContactFilterOptionsMixin["ContactProbeSensor"],
     SimpleSensorOptions["ContactProbeSensor"],
     TactileProbeSensorOptionsMixin["ContactProbeSensor"],
     ViscoelasticHysteresisOptionsMixin["ContactProbeSensor"],
@@ -297,7 +305,7 @@ class ContactProbe(
 
 
 class ContactDepthProbe(
-    RigidSensorOptionsMixin["ContactDepthProbeSensor"],
+    ContactFilterOptionsMixin["ContactDepthProbeSensor"],
     SimpleSensorOptions["ContactDepthProbeSensor"],
     TactileProbeSensorOptionsMixin["ContactDepthProbeSensor"],
     ViscoelasticHysteresisOptionsMixin["ContactDepthProbeSensor"],
@@ -315,7 +323,7 @@ class ContactDepthProbe(
 
 
 class KinematicTaxel(
-    RigidSensorOptionsMixin["KinematicTaxelSensor"],
+    ContactFilterOptionsMixin["KinematicTaxelSensor"],
     SimpleSensorOptions["KinematicTaxelSensor"],
     TactileProbeSensorOptionsMixin["KinematicTaxelSensor"],
     ViscoelasticHysteresisOptionsMixin["KinematicTaxelSensor"],
@@ -395,6 +403,7 @@ class ElastomerTaxel(
 ):
     """
     An elastomer tactile sensor that implements HydroShear-style marker displacement from Genesis SDF queries.
+
     The tracked rigid links are sampled into indenter on-surface points for shear history, while marker dilation is
     queried directly from the tracked geometry SDF.
 
@@ -448,18 +457,6 @@ class ElastomerTaxel(
         regularizing the ``1/r`` kernel at scale ``h`` (``r_hat * r / (r^2 + h^2)``). ``0`` (default) keeps the
         free-space kernel, regularized at the probe spacing (a numerical guard, not a physical scale -- set the
         thickness to control the global response physically).
-    elastomer_boundary : array-like[float], shape (m, 3), optional
-        Closed loop of points (link-local frame) tracing the gel's clamped housing wall -- the lateral Dirichlet
-        condition (total displacement = 0 on the loop) a bonded-slab FEM would use. When set, a wall-correction
-        field is solved at build from the depth-averaged bonded-layer (Darcy-Brinkman) equations with the free
-        field's negated wall trace as Dirichlet data, so per step the *total* in-plane displacement vanishes at
-        the wall with a physical boundary layer of width ``~ elastomer_thickness / sqrt(3)``: outward flow is
-        reduced near the wall (never reversed) and the marker stretch *gradient* between the contact and the wall
-        is enhanced -- the clamped-pad signature -- while the deep interior recovers the unconfined field exactly.
-        Touches only the in-plane channels (the normal bulge is unchanged) and clamps the full ``compressibility``
-        blend. Requires ``elastomer_thickness > 0`` (the wall-layer width is physical, set by the gel thickness)
-        and a grid (FFT) layout. ``None`` (default) leaves the field unconfined. The model has no tunable shape
-        parameters: wall behavior is fully determined by the loop geometry and the thickness.
     lambda_d: float
         Falloff coefficient (in 1/m^2) for the Gaussian dilation kernel ``exp(-lambda_d * r^2)`` (larger = sharper,
         more localized; smaller = broader). It sets the width of the local in-plane bulge (weighted by
@@ -499,9 +496,6 @@ class ElastomerTaxel(
     normal_exponent: NonNegativeFloat = 2.0
     compressibility: NonNegativeFloat = 1.0
     elastomer_thickness: NonNegativeFloat = 0.0
-    # (m, 3) closed boundary loop; validated in model_post_init (pydantic's nested-tuple unions don't cleanly
-    # disambiguate a 2D float array). None -> free-space dilation.
-    elastomer_boundary: Any | None = None
 
     # Shear-anchor gate defaults (see ContactHysteresisOptionsMixin): anchor at 10 um penetration, release only
     # once separated by 0.1 mm.
@@ -517,15 +511,6 @@ class ElastomerTaxel(
             gs.raise_exception(f"normal_exponent must be greater than or equal to 1.0. Got {self.normal_exponent}.")
         if self.compressibility > 1.0:
             gs.raise_exception(f"compressibility must be in [0, 1]. Got {self.compressibility}.")
-        if self.elastomer_boundary is not None:
-            b = np.asarray(self.elastomer_boundary, dtype=float)
-            if b.ndim != 2 or b.shape[0] < 3 or b.shape[1] != 3:
-                gs.raise_exception(f"elastomer_boundary must be a closed loop of shape (m>=3, 3). Got shape {b.shape}.")
-            if self.elastomer_thickness <= 0.0:
-                gs.raise_exception(
-                    "elastomer_boundary requires elastomer_thickness > 0: the clamped-wall boundary layer width "
-                    "is set by the gel thickness (h / sqrt(3)), not by a tunable parameter."
-                )
 
 
 class ProximityTaxel(
@@ -556,6 +541,11 @@ class ProximityTaxel(
     shear_coupling : float
         Scales penetration-weighted tangential slip ``sum_i P_i * v_{t,i}`` into a shear force contribution (see
         sensor documentation). Set to ``0.0`` to disable shear and use only the normal channel.
+    twist_scalar : float
+        Scales the relative angular velocity about the contact normal into a torsional (spin) torque
+        ``-twist_scalar * dot(relative_angular_velocity, n) * n``. This is the only source of torque about the normal;
+        all remaining torque is in-plane tilting moment. Keep it positive to sense twisting slip, or set to ``0.0`` to
+        report those tilting moments alone.
     density_scalar : int
         Reference point count for normalizing summed penetrations against tracked cloud size
         (scale is ``density_scalar / max(N_pc, 1)`` for this sensor's tracked samples).
@@ -567,4 +557,5 @@ class ProximityTaxel(
 
     stiffness: NonNegativeFloat = 100.0
     shear_coupling: NonNegativeFloat = 0.0
+    twist_scalar: NonNegativeFloat = 1.0
     density_scalar: PositiveInt = 100

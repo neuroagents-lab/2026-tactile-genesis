@@ -59,14 +59,11 @@ def _add_tactile_sensor(
         contact_depth_query=contact_depth_query,
     )
     if noise:
-        # Sensor imperfections shared by every tactile sensor type: viscoelastic hysteresis on the measured
-        # branch, a noised sensing radius, and a per-taxel measured-branch depth gain. Grid-capable taxel sensors
-        # additionally get spatial crosstalk (see ``grid_crosstalk_kwargs`` below).
         common.update(
-            hysteresis_strength=0.5,  # viscoelastic overshoot fraction
-            hysteresis_tau=0.1,  # viscoelastic relaxation time constant (seconds)
-            probe_radius_noise=0.001,  # additive sensing-radius noise (meters)
-            probe_gain=1.5,  # per-taxel measured-branch depth gain
+            hysteresis_strength=0.5,
+            hysteresis_tau=0.1,  # seconds
+            probe_radius_noise=0.001,  # meters
+            probe_gain=1.5,
         )
     if sensor_type == "elastomer":
         return scene.add_sensor(
@@ -74,10 +71,14 @@ def _add_tactile_sensor(
                 probe_local_pos=probe_local_pos,
                 probe_local_normal=probe_normal,
                 track_link_idx=track_link_idx,
-                n_sample_points=2000,
-                dilate_scale=1.0,
-                shear_scale=2.0,
-                normal_exponent=1.0,
+                n_sample_points=1000,
+                lambda_d=5000.0,
+                lambda_s=4000.0,
+                dilate_scale=0.1,
+                shear_scale=1.0,
+                normal_exponent=1.5,
+                compressibility=0.8,
+                debug_point_cloud_radius=0.001,
                 **common,
             )
         )
@@ -86,8 +87,7 @@ def _add_tactile_sensor(
     is_grid = probe_local_pos.ndim == 3
     probe_local_pos = probe_local_pos.reshape(-1, 3)
     # Spatial crosstalk needs a regular grid layout, so enable it under --noise only for the grid-capable taxel
-    # sensors (and only the plane grid, not the dome). The conservative 3x3 kernel sums to 1 (center 0.6), so it
-    # bleeds ~40% of each taxel's measured force/torque onto its neighbors without changing the total.
+    # sensors (and only the plane grid, not the dome). The 3x3 kernel sums to 1, so it conserves total force.
     grid_crosstalk_kwargs = (
         dict(
             probe_local_pos=grid_local_pos,
@@ -104,9 +104,9 @@ def _add_tactile_sensor(
             )
         )
     if sensor_type == "contact":
-        # Schmitt-trigger thresholds (contact depth in meters): a taxel latches on above contact_threshold and
-        # only releases once the depth drops back below the lower release_threshold.
         return scene.add_sensor(
+            # Schmitt-trigger thresholds (contact depth in meters): a taxel latches on above contact_threshold and
+            # only releases once the depth drops back below the lower release_threshold.
             gs.sensors.ContactProbe(
                 probe_local_pos=probe_local_pos,
                 contact_threshold=0.004,
@@ -120,7 +120,7 @@ def _add_tactile_sensor(
                 normal_stiffness=500.0,
                 normal_damping=1.0,
                 shear_scalar=4.0,
-                twist_scalar=4.0,
+                twist_scalar=1.0,
                 normal_exponent=1.5,
                 **grid_crosstalk_kwargs,
                 **common,
@@ -137,6 +137,7 @@ def _add_tactile_sensor(
                 shear_coupling=10.0,
                 probe_local_normal=probe_normal,
                 debug_point_cloud_radius=0.0005,
+                debug_probe_sphere_opacity=0.0,
                 debug_probe_color=(0.2, 0.6, 1.0),
                 debug_contact_color=(1.0, 0.2, 0.2),
                 **grid_crosstalk_kwargs,
@@ -144,6 +145,13 @@ def _add_tactile_sensor(
             )
         )
     raise ValueError(sensor_type)
+
+
+def _force_torque_field(sensor: "Sensor", n_envs: int) -> tuple[np.ndarray, np.ndarray]:
+    reading = sensor.read()
+    force = tensor_to_array(reading.force).reshape(n_envs, -1, 3)
+    torque = tensor_to_array(reading.torque).reshape(n_envs, -1, 3)
+    return force, torque
 
 
 def _plot_tactile_sensor(
@@ -161,16 +169,40 @@ def _plot_tactile_sensor(
 
     env_titles = OBJ_PER_ENV_LABELS[:n_envs]
 
-    # Per-taxel vector-field sensors: one subplot per env, sharing the probe layout. data_func returns (n_envs, N, 3).
-    VECTOR_FIELD_SETUP = {
-        "elastomer": ("ElastomerTaxel marker displacements", 0.1, 0.1, lambda: sensor.read()),
-        "kinematic": ("KinematicTaxel force", 0.01, 1.0, lambda: sensor.read().force),
-        "proximity": ("ProximityTaxel force", 0.1, 1.0, lambda: sensor.read().force),
+    # read_field returns (n_envs, N, 3) for the force/displacement field. The two taxel sensors that also estimate a
+    # torque return a (force, torque) pair, which overlays a curved twist arrow (twist_scale_factor set).
+    vector_field_setup = {
+        "elastomer": (
+            "ElastomerTaxel marker displacements",
+            1.0,
+            0.01,
+            None,
+            1.0,
+            lambda: tensor_to_array(sensor.read()).reshape(n_envs, -1, 3),
+        ),
+        "kinematic": (
+            "KinematicTaxel force + twist",
+            0.01,
+            1.0,
+            0.002,
+            2.0,
+            lambda: _force_torque_field(sensor, n_envs),
+        ),
+        "proximity": (
+            "ProximityTaxel force + twist",
+            0.5,
+            2.0,
+            0.001,
+            1.0,
+            lambda: _force_torque_field(sensor, n_envs),
+        ),
     }
-    if sensor_type in VECTOR_FIELD_SETUP:
-        title, scale_factor, max_magnitude, read_field = VECTOR_FIELD_SETUP[sensor_type]
-        scene.start_recording(
-            lambda: tensor_to_array(read_field()).reshape(n_envs, -1, 3),
+    if sensor_type in vector_field_setup:
+        title, scale_factor, max_magnitude, twist_scale_factor, twist_max_magnitude, read_field = vector_field_setup[
+            sensor_type
+        ]
+        scene.add_recorder(
+            read_field,
             gs.recorders.MPLVectorFieldPlot(
                 title=title,
                 positions=sensor.probe_local_pos.reshape(-1, 3),
@@ -178,6 +210,8 @@ def _plot_tactile_sensor(
                 scale_factor=scale_factor,
                 max_magnitude=max_magnitude,
                 subplot_titles=env_titles,
+                twist_scale_factor=twist_scale_factor,
+                twist_max_magnitude=twist_max_magnitude,
             ),
         )
         return
@@ -187,62 +221,44 @@ def _plot_tactile_sensor(
         "depth": ("ContactDepthProbe max depth", "depth", lambda r: float(r.max())),
         "contact": ("ContactProbe taxels in contact", "# taxels", lambda r: float(r.sum())),
     }[sensor_type]
-    scene.start_recording(
+    scene.add_recorder(
         lambda: tuple(reduce_fn(sensor.read()[i]) for i in range(n_envs)),
-        gs.recorders.MPLLinePlot(title=title, x_label="step", y_label=y_label, history_length=200, labels=env_titles),
+        gs.recorders.MPLLinePlot(
+            labels=env_titles,
+            x_label="step",
+            y_label=y_label,
+            history_length=200,
+            title=title,
+        ),
     )
-
-
-def _print_sensor_reading(sensor_type: str, sensor: "Sensor", t: float) -> None:
-    data = sensor.read()
-    if sensor_type == "elastomer":
-        magnitude = torch.linalg.norm(data, dim=-1)
-        if magnitude.max() > gs.EPS:
-            print(f"t={t:.2f}s  max|displacement|={magnitude.max():.5f}")
-    elif sensor_type == "depth":
-        max_depth = data.max()
-        if max_depth > gs.EPS:
-            print(f"t={t:.2f}s  max depth={max_depth:.4f}")
-    elif sensor_type == "contact":
-        n_contact = int(data.sum())
-        if n_contact > 0:
-            print(f"t={t:.2f}s  taxels in contact={n_contact}")
-    elif sensor_type == "kinematic":
-        magnitude = torch.linalg.norm(data.force, axis=-1).max()
-        if magnitude > gs.EPS:
-            print(f"t={t:.2f}s  max|F|={magnitude:.4f}")
-    elif sensor_type == "proximity":
-        magnitude = torch.linalg.norm(data.force, dim=-1)
-        if magnitude.max() > gs.EPS:
-            print(f"t={t:.2f}s  mean|F|={magnitude.mean():.5f}  max|F|={magnitude.max():.5f}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Interactive tactile sandbox with selectable sensor type")
-    parser.add_argument("--vis", "-v", action="store_true", default=False, help="Show visualization GUI")
-    parser.add_argument("--gpu", action="store_true", help="Run on GPU instead of CPU")
+    parser.add_argument("-v", "--vis", action="store_true", help="Show visualization GUI")
+    parser.add_argument("-g", "--gpu", action="store_true", help="Run on GPU instead of CPU")
     parser.add_argument(
-        "--set-pos", action="store_true", help="Set object position directly instead of using control force."
+        "--set-pos", action="store_true", help="Set object position directly instead of using control force"
     )
-    parser.add_argument("--seconds", "-t", type=float, default=3.0, help="Seconds to simulate (headless mode)")
+    parser.add_argument("-t", "--seconds", type=float, default=3.0, help="Seconds to simulate (headless mode)")
     parser.add_argument("--dome", action="store_true", help="Change the sensor object to a dome instead of a box")
     parser.add_argument(
         "--sensor",
         choices=("elastomer", "depth", "contact", "kinematic", "proximity"),
         default="elastomer",
-        help="Type of tactile sensor to use.",
+        help="Tactile sensor implementation",
     )
     parser.add_argument(
         "--contact-depth-query",
         choices=("sdf", "raycast"),
         default=None,
-        help="Contact-depth backend for the tactile sensor (default: sensor's own default, currently sdf).",
+        help="Contact-depth backend, falling back to the sensor's own default when unset",
     )
     parser.add_argument(
         "--noise",
         action="store_true",
         help="Enable sensor imperfections (viscoelastic hysteresis, probe_radius_noise, probe_gain, and spatial "
-        "crosstalk on grid taxel sensors).",
+        "crosstalk on grid taxel sensors)",
     )
     args = parser.parse_args()
 
@@ -254,11 +270,11 @@ def main() -> None:
 
     scene = gs.Scene(
         sim_options=gs.options.SimOptions(
-            gravity=(0.0, 0.0, 0.0),
             substeps=4,
+            gravity=(0.0, 0.0, 0.0),
         ),
         viewer_options=gs.options.ViewerOptions(
-            camera_pos=(-0.7, 0.2, 1.0),
+            camera_pos=(0.5, -0.2, 0.5),
             camera_lookat=(0.0, 0.0, SENSOR_OBJ_Z),
         ),
         profiling_options=gs.options.ProfilingOptions(
@@ -319,7 +335,6 @@ def main() -> None:
         morph=[
             gs.morphs.Mesh(
                 file=torus_path,
-                euler=(0.0, 0.0, 0.0),
                 scale=OBJECT_SIZE / 2,
                 convexify=False,
             ),
@@ -337,8 +352,12 @@ def main() -> None:
                 scale=0.001,
             ),
         ],
-        surface=gs.surfaces.Default(color=(1.0, 1.0, 1.0, 1.0)),
-        material=gs.materials.Rigid(friction=0.5),
+        surface=gs.surfaces.Default(
+            color=(1.0, 1.0, 1.0, 1.0),
+        ),
+        material=gs.materials.Rigid(
+            friction=0.5,
+        ),
     )
 
     sensor = _add_tactile_sensor(
@@ -391,9 +410,6 @@ def main() -> None:
             nonlocal obj_target_pos
             delta = (-1 if is_negative else 1) * KEY_DPOS
             obj_target_pos[..., index] += delta
-            # obj_target_pos[..., 2] = np.maximum(
-            #     obj_target_pos[..., 2], obj_init_pos[..., 2] - OBJECT_INITIAL_CLEARANCE - OBJECT_MAX_PENETRATION
-            # )
 
         def rotate(axis_idx: int, is_negative: bool):
             nonlocal obj_target_euler, obj_target_quat
@@ -402,10 +418,10 @@ def main() -> None:
             obj_target_quat = gu.euler_to_quat(obj_target_euler)
 
         scene.viewer.register_keybinds(
-            Keybind("move_forward", Key.UP, KeyAction.HOLD, callback=translate, args=(0, False)),
-            Keybind("move_backward", Key.DOWN, KeyAction.HOLD, callback=translate, args=(0, True)),
-            Keybind("move_right", Key.RIGHT, KeyAction.HOLD, callback=translate, args=(1, True)),
-            Keybind("move_left", Key.LEFT, KeyAction.HOLD, callback=translate, args=(1, False)),
+            Keybind("move_forward", Key.UP, KeyAction.HOLD, callback=translate, args=(0, True)),
+            Keybind("move_backward", Key.DOWN, KeyAction.HOLD, callback=translate, args=(0, False)),
+            Keybind("move_right", Key.RIGHT, KeyAction.HOLD, callback=translate, args=(1, False)),
+            Keybind("move_left", Key.LEFT, KeyAction.HOLD, callback=translate, args=(1, True)),
             Keybind("move_down", Key.J, KeyAction.HOLD, callback=translate, args=(2, True)),
             Keybind("move_up", Key.K, KeyAction.HOLD, callback=translate, args=(2, False)),
             Keybind("rotate_cw", Key.M, KeyAction.HOLD, callback=rotate, args=(2, True)),
@@ -437,7 +453,9 @@ def main() -> None:
 
     try:
         while is_running:
-            t = scene.t * scene.dt
+            # Every environment of this scene runs the same schedule, so one of them stands for the clock printed
+            # and compared below.
+            t = float(scene.get_time(envs_idx=0))
             if args.vis:
                 if args.set_pos:
                     obj.set_pos(obj_target_pos)
@@ -445,7 +463,25 @@ def main() -> None:
                 else:
                     obj.control_dofs_position(gu.quat_to_xyz(obj_target_quat), dofs_idx_local=slice(3, 6))
                     obj.control_dofs_position(obj_target_pos, dofs_idx_local=slice(0, 3))
-            _print_sensor_reading(args.sensor, sensor, t)
+            data = sensor.read()
+            if args.sensor == "elastomer":
+                magnitude = torch.linalg.norm(data, dim=-1)
+                if magnitude.max() > gs.EPS:
+                    print(f"t={t:.2f}s  max|displacement|={magnitude.max():.5f}")
+            elif args.sensor == "depth":
+                max_depth = data.max()
+                if max_depth > gs.EPS:
+                    print(f"t={t:.2f}s  max depth={max_depth:.4f}")
+            elif args.sensor == "contact":
+                n_contact = int(data.sum())
+                if n_contact > 0:
+                    print(f"t={t:.2f}s  taxels in contact={n_contact}")
+            elif args.sensor in ("kinematic", "proximity"):
+                # |twist| is the plotted torque about the view normal (the twist_scalar spin term); print to calibrate.
+                force_mag = torch.linalg.norm(data.force, dim=-1).max()
+                twist_mag = (data.torque @ data.torque.new_tensor(probe_normal_axis)).abs().max()
+                if force_mag > gs.EPS:
+                    print(f"t={t:.2f}s  max|F|={force_mag:.4f}  max|twist|={twist_mag:.5f}")
 
             scene.step()
 

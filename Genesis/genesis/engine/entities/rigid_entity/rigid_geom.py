@@ -1,6 +1,5 @@
 import os
 import pickle as pkl
-from itertools import chain
 from typing import TYPE_CHECKING
 
 import igl
@@ -13,7 +12,9 @@ import genesis as gs
 import genesis.utils.geom as gu
 import genesis.utils.mesh as mu
 from genesis.repr_base import RBC
-from genesis.utils.misc import tensor_to_array, qd_to_torch, DeprecationError
+from genesis.utils.misc import DeprecationError, qd_to_torch, tensor_to_array
+
+from .description import RigidGeomDescription, RigidVisGeomDescription
 
 if TYPE_CHECKING:
     from genesis.engine.materials.rigid import Rigid as RigidMaterial
@@ -29,7 +30,8 @@ NUM_VERTS_VISUAL_GEOM_AABB = 200
 
 class RigidGeom(RBC):
     """
-    A `RigidGeom` is the basic building block of a `RigidEntity` for collision checking. It is usually constructed from a single mesh. This can be accessed via `link.geoms`.
+    A `RigidGeom` is the basic building block of a `RigidEntity` for collision checking. It is usually constructed
+    from a single mesh. This can be accessed via `link.geoms`.
     """
 
     def __init__(
@@ -41,32 +43,19 @@ class RigidGeom(RBC):
         face_start: int,
         edge_start: int,
         verts_state_start: int,
-        mesh: "Mesh",
-        type: gs.GEOM_TYPE,
-        friction: float,
-        sol_params,
-        init_pos,
-        init_quat,
         needs_coup: bool,
-        contype,
-        conaffinity,
-        center_init=None,
-        data=None,
+        desc: RigidGeomDescription,
     ):
+        mesh = desc.mesh
+        self.desc: RigidGeomDescription = desc
         self._link: "RigidLink" = link
         self._entity: "RigidEntity" = link.entity
         self._material: "RigidMaterial" = link.entity.material
         self._solver: "RigidSolver" = link.entity.solver
-        self._mesh: "Mesh" = mesh
 
         self._uid = gs.UID()
         self._idx = idx
-        self._type: gs.GEOM_TYPE = type
-        self._friction: float = friction
-        self._sol_params = sol_params
         self._needs_coup: bool = needs_coup
-        self._contype = int(contype)
-        self._conaffinity = int(conaffinity)
         self._is_convex: bool = mesh.is_convex
         self._cell_start: int = cell_start
         self._vert_start: int = vert_start
@@ -77,9 +66,6 @@ class RigidGeom(RBC):
         self._coup_softness: float = self._material.coup_softness
         self._coup_friction: float = self._material.coup_friction
         self._coup_restitution: float = self._material.coup_restitution
-
-        self._init_pos: np.ndarray = init_pos
-        self._init_quat: np.ndarray = init_quat
 
         # For heterogeneous simulation: which environments this geom is active in (None = all envs)
         self.active_envs_mask: torch.Tensor | None = None
@@ -93,15 +79,14 @@ class RigidGeom(RBC):
         self._surface = mesh.surface
         self._metadata = mesh.metadata
 
-        if center_init is None:
-            self._init_center_pos = np.repeat(
-                self._init_verts.mean(0, keepdims=True), repeats=self._init_verts.shape[0], axis=0
-            )
-        else:
-            self._init_center_pos = np.array(center_init)
+        self._init_center_pos = np.repeat(
+            self._init_verts.mean(0, keepdims=True), repeats=self._init_verts.shape[0], axis=0
+        )
+
+        # The solver reads a row of fixed width, so copy the described shape data into one
         self._data = np.zeros([7])
-        if data is not None:
-            self._data[: len(data)] = data
+        if desc.data is not None:
+            self._data[: len(desc.data)] = desc.data
 
         # verts and faces for sdf genertaion
         if "sdf_mesh" in self._metadata:
@@ -119,13 +104,9 @@ class RigidGeom(RBC):
                 "decimation. (see FileMorph options)"
             )
 
-        # Compute adjacency graph
-        tmesh = trimesh.Trimesh(vertices=self._init_verts, faces=self._init_faces, process=False)
-        all_vert_neighbors_list = tmesh.vertex_neighbors
-        assert self.n_verts == len(all_vert_neighbors_list)
-        self.vert_neighbors = np.array(tuple(chain.from_iterable(all_vert_neighbors_list)), dtype=gs.np_int)
-        self.vert_n_neighbors = np.array(tuple(map(len, all_vert_neighbors_list)), dtype=gs.np_int)
-        self.vert_neighbor_start = np.array((0, *np.cumsum(self.vert_n_neighbors)[:-1]), dtype=gs.np_int)
+        # Adjacency graph, shared by reference with sibling geoms that back the same processed geometry.
+        self.vert_neighbors, self.vert_n_neighbors, self.vert_neighbor_start = mesh.get_vert_adjacency()
+        assert self.n_verts == len(self.vert_n_neighbors)
 
         # NOTE: sdf size is from the center of the lower voxel cell to the center of the upper voxel cell. Add
         # padding. The cell size is anisotropic - each axis is sized independently to its own extent - so a thin
@@ -138,8 +119,28 @@ class RigidGeom(RBC):
         grid_size = (upper - lower).max() * padding_ratio + (upper - lower)
         per_axis_lower = grid_size / (self._material.sdf_max_res - 1)
         per_axis_upper = grid_size / max(self._material.sdf_min_res - 1, 2)
-        self._sdf_cell_size = gs.EPS + np.clip(self._material.sdf_cell_size, per_axis_lower, per_axis_upper)
+        # The material cell size is the target. A convex geom has no thin wall to tunnel through, so it keeps that
+        # target. A non-convex geom tunnels when the cell is coarser than its thinnest wall, so the target is shrunk
+        # to fit 2 cells across the wall (its area-weighted p25 thickness) whenever that is finer; the per-axis clip
+        # below still bounds it to [sdf_min_res, sdf_max_res]. The shrink applies to all three axes, not just the
+        # wall's normal axis: the certified penetration bounds that hold shell contacts apart need lattice points
+        # near the contact in every direction, so a wall must be finely sampled along its tangent axes too (see
+        # get_wall_thickness).
+        cell_size_target = self._material.sdf_cell_size
+        if not self._is_convex:
+            # The wall-thickness probe only makes sense on a closed surface: on an open mesh the inward rays escape
+            # through the holes, so keep the material target there. The sdf mesh probed by 'get_wall_thickness' is a
+            # proxy for this collision mesh and must share its watertightness, hence it raises if that does not hold.
+            if self.desc.mesh.is_watertight:
+                wall_thickness = mu.get_wall_thickness(self._sdf_verts, self._sdf_faces)
+                cell_size_target = min(cell_size_target, wall_thickness / 2.0)
+            else:
+                gs.logger.warning(f"Geom idx {self._idx} is not watertight; skipping wall-thickness SDF refinement.")
+        self._sdf_cell_size = gs.EPS + np.clip(cell_size_target, per_axis_lower, per_axis_upper)
         self._sdf_res = np.ceil(grid_size / self._sdf_cell_size).astype(gs.np_int) + 1
+        # Constant once the SDF resolution is fixed. Cached because the solver re-reads it for every geom on each
+        # 'add_entity' (to lay out cell offsets), which would otherwise recompute the product for every prior geom.
+        self._n_cells = int(np.prod(self._sdf_res))
         self._sdf_grad_delta = (
             np.zeros(3, dtype=gs.np_float) if self.type == gs.GEOM_TYPE.TERRAIN else self._sdf_cell_size * 1e-2
         )
@@ -150,13 +151,7 @@ class RigidGeom(RBC):
 
     def _preprocess(self):
         # compute file name via hashing for caching
-        self._gsd_path = mu.get_gsd_path(
-            self._init_verts,
-            self._init_faces,
-            self._material.sdf_cell_size,
-            self._material.sdf_min_res,
-            self._material.sdf_max_res,
-        )
+        self._gsd_path = mu.get_gsd_path(self._init_verts, self._init_faces, self._sdf_res, self._sdf_cell_size)
 
         # loading pre-computed cache if available
         is_cached_loaded = False
@@ -267,7 +262,7 @@ class RigidGeom(RBC):
         """
         Get the geom's trimesh object.
         """
-        return self._mesh.trimesh
+        return self.desc.mesh.trimesh
 
     def get_sdf_trimesh(self, color=[1.0, 1.0, 0.6, 1.0]):
         """
@@ -332,16 +327,70 @@ class RigidGeom(RBC):
             )
             self._solver.scene.draw_debug_mesh(boundary_mesh, T=T)
 
+    @gs.assert_built
     def set_friction(self, friction):
         """
         Set the friction coefficient of this geometry.
         """
         if friction < 0:
             gs.raise_exception("`friction` must be non-negative.")
-        self._friction = friction
+        self._solver.set_geom_friction(friction, self._idx)
 
-        if self._solver.is_built:
-            self._solver.set_geom_friction(friction, self._idx)
+    @gs.assert_built
+    def get_friction(self):
+        """
+        Get the friction coefficient the simulation is currently using for this geom.
+
+        Returns
+        -------
+        friction : torch.Tensor, shape ()
+            The friction coefficient of the geom.
+        """
+        return self._solver.get_geoms_friction(self._idx)[0]
+
+    @gs.assert_built
+    def get_friction_torsional(self):
+        """
+        Get the torsional friction coefficient the simulation is currently using for this geom (see
+        'gs.materials.Rigid').
+
+        Returns
+        -------
+        friction_torsional : torch.Tensor, shape ()
+            The torsional friction coefficient of the geom.
+        """
+        return self._solver.get_geoms_friction_torsional(self._idx)[0]
+
+    @gs.assert_built
+    def get_friction_rolling(self):
+        """
+        Get the rolling friction coefficient the simulation is currently using for this geom (see
+        'gs.materials.Rigid').
+
+        Returns
+        -------
+        friction_rolling : torch.Tensor, shape ()
+            The rolling friction coefficient of the geom.
+        """
+        return self._solver.get_geoms_friction_rolling(self._idx)[0]
+
+    @gs.assert_built
+    def set_friction_torsional(self, friction_torsional):
+        """
+        Set the torsional friction coefficient of this geometry (see 'gs.materials.Rigid').
+        """
+        if friction_torsional < 0:
+            gs.raise_exception("`friction_torsional` must be non-negative.")
+        self._solver.set_geom_friction_torsional(friction_torsional, self._idx)
+
+    @gs.assert_built
+    def set_friction_rolling(self, friction_rolling):
+        """
+        Set the rolling friction coefficient of this geometry (see 'gs.materials.Rigid').
+        """
+        if friction_rolling < 0:
+            gs.raise_exception("`friction_rolling` must be non-negative.")
+        self._solver.set_geom_friction_rolling(friction_rolling, self._idx)
 
     # ------------------------------------------------------------------------------------
     # -------------------------------- real-time state -----------------------------------
@@ -352,8 +401,8 @@ class RigidGeom(RBC):
         """
         Get the position of the geom.
 
-        When 'relative' is True (default), the position is reported in the user frame, with the entity's morph pose
-        offset stripped, rather than the world frame used by the solver.
+        When 'relative' is True (default), the position reported is that of the authored geom origin. The internal geom
+        origin used by the solver is the authored one moved by the entity's morph 'offset_pos' / 'offset_quat'.
         """
         return self._solver.get_geoms_pos(self._idx, envs_idx, relative=relative)[..., 0, :]
 
@@ -362,8 +411,8 @@ class RigidGeom(RBC):
         """
         Get the quaternion of the geom.
 
-        When 'relative' is True (default), the orientation is reported in the user frame, with the entity's morph pose
-        offset stripped, rather than the world frame used by the solver.
+        When 'relative' is True (default), the orientation reported is that of the authored geom origin. The internal
+        geom origin used by the solver is the authored one moved by the entity's morph 'offset_pos' / 'offset_quat'.
         """
         return self._solver.get_geoms_quat(self._idx, envs_idx, relative=relative)[..., 0, :]
 
@@ -376,9 +425,9 @@ class RigidGeom(RBC):
 
         verts_idx = slice(self.verts_state_start, self.verts_state_end)
         if self.is_fixed and not self._entity._batch_fixed_verts:
-            tensor = qd_to_torch(self._solver.fixed_verts_state.pos, verts_idx, copy=True)
+            tensor = qd_to_torch(self._solver.dyn_state.fixed_verts.pos, verts_idx, copy=True)
         else:
-            tensor = qd_to_torch(self._solver.free_verts_state.pos, None, verts_idx, transpose=True, copy=True)
+            tensor = qd_to_torch(self._solver.dyn_state.free_verts.pos, None, verts_idx, transpose=True, copy=True)
             if self._solver.n_envs == 0:
                 tensor = tensor[0]
         return tensor
@@ -398,16 +447,14 @@ class RigidGeom(RBC):
         if self._solver.is_built:
             self._solver.set_sol_params(sol_params, geoms_idx=self._idx, envs_idx=None)
         else:
-            self._sol_params = sol_params
+            self.desc.sol_params = sol_params
 
-    @property
-    def sol_params(self):
+    @gs.assert_built
+    def get_sol_params(self):
         """
-        Get the solver parameters of this geometry.
+        Get the solver parameters the simulation is currently using for this geom.
         """
-        if self._solver.is_built:
-            return self._solver.get_sol_params(geoms_idx=self._idx, envs_idx=None)[0]
-        return self._sol_params
+        return self._solver.get_sol_params(geoms_idx=self._idx, envs_idx=None)[0]
 
     # ------------------------------------------------------------------------------------
     # ----------------------------------- properties -------------------------------------
@@ -432,14 +479,7 @@ class RigidGeom(RBC):
         """
         Get the type of the geom.
         """
-        return self._type
-
-    @property
-    def friction(self):
-        """
-        Get the friction coefficient of the geom.
-        """
-        return self._friction
+        return self.desc.type
 
     @property
     def data(self):
@@ -485,7 +525,7 @@ class RigidGeom(RBC):
 
     @property
     def mesh(self) -> "Mesh":
-        return self._mesh
+        return self.desc.mesh
 
     @property
     def needs_coup(self) -> bool:
@@ -504,7 +544,7 @@ class RigidGeom(RBC):
         `(geom1.contype & geom2.conaffinity) || (geom2.contype & geom1.conaffinity) == True`. This is a powerful
         mechanism borrowed from Open Dynamics Engine.
         """
-        return self._contype
+        return self.desc.contype
 
     @property
     def conaffinity(self) -> int:
@@ -513,7 +553,7 @@ class RigidGeom(RBC):
 
         See `contype` documentation for details.
         """
-        return self._conaffinity
+        return self.desc.conaffinity
 
     @property
     def coup_softness(self) -> float:
@@ -541,14 +581,14 @@ class RigidGeom(RBC):
         """
         Get the initial position of the geom.
         """
-        return self._init_pos
+        return self.desc.pos
 
     @property
     def init_quat(self) -> np.ndarray:
         """
         Get the initial quaternion of the geom.
         """
-        return self._init_quat
+        return self.desc.quat
 
     @property
     def init_verts(self):
@@ -698,7 +738,7 @@ class RigidGeom(RBC):
         """
         Number of cells in the geom's signed distance field (SDF).
         """
-        return np.prod(self.sdf_res)
+        return self._n_cells
 
     @property
     def n_verts(self) -> int:
@@ -822,25 +862,16 @@ class RigidVisGeom(RBC):
     A `RigidVisGeom` is a counterpart of `RigidGeom`, but for visualization purposes. This can be accessed via `link.vis_geoms`.
     """
 
-    def __init__(
-        self,
-        link,
-        idx,
-        vvert_start,
-        vface_start,
-        vmesh,
-        init_pos,
-        init_quat,
-    ):
+    def __init__(self, link, idx, vvert_start, vface_start, desc: RigidVisGeomDescription):
+        self.desc: RigidVisGeomDescription = desc
         self._link = link
         self._entity = link.entity
         self._material = link.entity.material
         self._solver = link.entity.solver
-        self._vmesh = vmesh
 
         # Lazy-initialize low-res geometry because it is usually unused and may be slow to compute
-        self._init_pos_tc = torch.from_numpy(init_pos).to(device=gs.device, dtype=gs.tc_float)
-        self._init_quat_tc = torch.from_numpy(init_quat).to(device=gs.device, dtype=gs.tc_float)
+        self._init_pos_tc = torch.from_numpy(desc.pos).to(device=gs.device, dtype=gs.tc_float)
+        self._init_quat_tc = torch.from_numpy(desc.quat).to(device=gs.device, dtype=gs.tc_float)
         self._aabb_verts: torch.Tensor | None = None
 
         self._uid = gs.UID()
@@ -849,20 +880,9 @@ class RigidVisGeom(RBC):
         self._vvert_start = vvert_start
         self._vface_start = vface_start
 
-        self._init_pos: np.ndarray = init_pos
-        self._init_quat: np.ndarray = init_quat
-
         # For heterogeneous simulation: which environments this vgeom is active in (None = all envs)
         self.active_envs_mask: torch.Tensor | None = None
         self.active_envs_idx: np.ndarray | None = None
-
-        self._init_vverts = vmesh.verts
-        self._init_vfaces = vmesh.faces
-        self._init_vnormals = vmesh.normals
-        self._uvs = vmesh.uvs
-        self._surface = vmesh.surface
-        self._metadata = vmesh.metadata
-        self._color = vmesh._color
 
     def _build(self):
         pass
@@ -871,7 +891,7 @@ class RigidVisGeom(RBC):
         """
         Get trimesh object.
         """
-        return self._vmesh.trimesh
+        return self.desc.vmesh.trimesh
 
     # ------------------------------------------------------------------------------------
     # -------------------------------- real-time state -----------------------------------
@@ -882,8 +902,8 @@ class RigidVisGeom(RBC):
         """
         Get the position of the visual geom.
 
-        When 'relative' is True (default), the position is reported in the user frame, with the entity's morph pose
-        offset stripped, rather than the world frame used by the solver.
+        When 'relative' is True (default), the position reported is that of the authored geom origin. The internal geom
+        origin used by the solver is the authored one moved by the entity's morph 'offset_pos' / 'offset_quat'.
         """
         return self._solver.get_vgeoms_pos(self._idx, envs_idx, relative=relative)[..., 0, :]
 
@@ -892,8 +912,8 @@ class RigidVisGeom(RBC):
         """
         Get the quaternion of the visual geom.
 
-        When 'relative' is True (default), the orientation is reported in the user frame, with the entity's morph pose
-        offset stripped, rather than the world frame used by the solver.
+        When 'relative' is True (default), the orientation reported is that of the authored geom origin. The internal
+        geom origin used by the solver is the authored one moved by the entity's morph 'offset_pos' / 'offset_quat'.
         """
         return self._solver.get_vgeoms_quat(self._idx, envs_idx, relative=relative)[..., 0, :]
 
@@ -932,6 +952,7 @@ class RigidVisGeom(RBC):
             gs.raise_exception(
                 "'set_vverts' requires the entity's morph to be created with 'enable_custom_vverts=True'."
             )
+        self._entity._is_vverts_overridden = True
         custom_offset = self._entity._custom_vvert_start - self._entity._vvert_start
         self._entity._solver.set_vverts(
             self.vvert_start + custom_offset,
@@ -955,8 +976,8 @@ class RigidVisGeom(RBC):
             )
 
         self._solver.update_vgeoms()
-        vgeoms_pos = qd_to_torch(self._solver.vgeoms_state.pos, envs_idx, transpose=True, copy=None)
-        vgeoms_quat = qd_to_torch(self._solver.vgeoms_state.quat, envs_idx, transpose=True, copy=None)
+        vgeoms_pos = qd_to_torch(self._solver.dyn_state.vgeoms.pos, envs_idx, transpose=True, copy=None)
+        vgeoms_quat = qd_to_torch(self._solver.dyn_state.vgeoms.quat, envs_idx, transpose=True, copy=None)
         init = torch.as_tensor(self.init_vverts, dtype=gs.tc_float, device=gs.device)
         pos = vgeoms_pos[..., self.idx, :].unsqueeze(-2)
         quat = vgeoms_quat[..., self.idx, :].unsqueeze(-2)
@@ -997,7 +1018,7 @@ class RigidVisGeom(RBC):
 
     @property
     def vmesh(self):
-        return self._vmesh
+        return self.desc.vmesh
 
     @property
     def solver(self):
@@ -1011,70 +1032,70 @@ class RigidVisGeom(RBC):
         """
         Get the metadata of the vgeom.
         """
-        return self._metadata
+        return self.desc.vmesh.metadata
 
     @property
     def init_pos(self):
         """
         Get the initial position of the vgeom.
         """
-        return self._init_pos
+        return self.desc.pos
 
     @property
     def init_quat(self):
         """
         Get the initial quaternion of the vgeom.
         """
-        return self._init_quat
+        return self.desc.quat
 
     @property
     def init_vverts(self):
         """
         Get the initial vertices of the vgeom.
         """
-        return self._init_vverts
+        return self.desc.vmesh.verts
 
     @property
     def init_vfaces(self):
         """
         Get the initial faces of the vgeom.
         """
-        return self._init_vfaces
+        return self.desc.vmesh.faces
 
     @property
     def init_vnormals(self):
         """
         Get the initial normals of the vgeom.
         """
-        return self._init_vnormals
+        return self.desc.vmesh.normals
 
     @property
     def uvs(self):
         """
         Get the UV coordinates of the vgeom.
         """
-        return self._uvs
+        return self.desc.vmesh.uvs
 
     @property
     def surface(self):
         """
         Get the surface object of the vgeom.
         """
-        return self._surface
+        return self.desc.vmesh.surface
 
     @property
     def n_vverts(self):
         """
         Number of vertices of the vgeom.
         """
-        return len(self._init_vverts)
+        return len(self.desc.vmesh.verts)
 
     @property
     def n_vfaces(self):
         """
         Number of faces of the vgeom.
         """
-        return len(self._init_vfaces)
+        return len(self.desc.vmesh.faces)
 
     @property
     def vvert_start(self):

@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Tactile Genesis: Exploring Tactile Sensors at Scale for Learning Dexterous Tasks</title>
+  <title>Tactile Genesis: Simulating Tactile Sensors at Scale to Explore Dexterous Task Learning</title>
   <meta name="description" content="A GPU-parallel tactile sensor simulation platform for studying which tactile abstractions a policy needs to learn dexterous manipulation.">
 
   <!-- Open Graph / social preview -->
   <meta property="og:title" content="Tactile Genesis">
-  <meta property="og:description" content="Exploring Tactile Sensors at Scale for Learning Dexterous Tasks.">
+  <meta property="og:description" content="Simulating Tactile Sensors at Scale to Explore Dexterous Task Learning.">
   <meta property="og:image" content="static/images/thumbnail.png">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary_large_image">
@@ -24,52 +24,45 @@
   <header class="hero">
     <div class="container">
       <h2 class="title">Tactile&nbsp;Genesis</h2>
-      <p class="subtitle">Exploring Tactile Sensors at Scale for Learning Dexterous Tasks</p>
+      <p class="subtitle">Simulating Tactile Sensors at Scale to Explore Dexterous Task Learning</p>
 
-      <ul class="authors">
-        <li><a href="https://trinityjchung.com" target="_blank" rel="noopener">Trinity Chung</a><sup>1</sup></li>
-        <li><a href="https://kashu7100.github.io" target="_blank" rel="noopener">Kashu Yamazaki</a><sup>1</sup></li>
-        <li>Dhruv Patel<sup>1</sup></li>
-        <li>Alexis Duburcq<sup>2</sup></li>
-        <li>Yiling Qiao<sup>2</sup></li>
-        <li><a href="https://www.cs.cmu.edu/~katef/" target="_blank" rel="noopener">Katerina Fragkiadaki</a><sup>1</sup></li>
-        <li><a href="https://anayebi.github.io" target="_blank" rel="noopener">Aran Nayebi</a><sup>1</sup></li>
-      </ul>
-
-      <ul class="affiliations">
-        <li><sup>1</sup>Carnegie Mellon University</li>
-        <li><sup>2</sup><a href="https://www.genesis.ai" target="_blank" rel="noopener">Genesis AI</a></li>
-      </ul>
-
-      <!-- <p class="venue">CoRL 2026</p> -->
+      <p class="authors authors--anon">Anonymous Authors</p>
 
 
       <div class="links">
-        <a class="btn" href="https://arxiv.org/abs/2606.22332" target="_blank" rel="noopener">
-          <span class="ico">&#128196;</span> Paper
-        </a>
-        <a class="btn" href="https://github.com/neuroagents-lab/2026-tactile-genesis" target="_blank" rel="noopener">
+        <a class="btn" href="https://anonymous.4open.science/r/icra-tactile-genesis/" target="_blank" rel="noopener">
           <span class="ico">&#9679;</span> Code
         </a>
-        <a class="btn" href="#video">
-          <span class="ico">&#9658;</span> Video
+        <a class="btn btn--ghost" href="#results">
+          <span class="ico">&#128200;</span> Results
         </a>
       </div>
     </div>
   </header>
 
-  <!-- ===================== TEASER VIDEO ===================== -->
-  <section id="video" class="section section--tight">
-    <div class="container">
-      <video class="teaser" controls playsinline>
-        <source src="static/videos/overview.mp4" type="video/mp4">
-      </video>
-      <p class="caption">
-        We integrate tactile sensors in
-        <a href="https://genesis-embodied-ai.github.io/" target="_blank" rel="noopener">Genesis</a> physics simulation,
-        exposing a representative set of tactile sensing abstractions &mdash; binary contact, contact depth, per-taxel
-        force/torque, elastomer marker displacement, geometry-aware proximity, and a voxelized temperature field &mdash;
-        under a common, configurable interface that runs across thousands of parallel environments on a single GPU.
+  <!-- ===================== ABSTRACT ===================== -->
+  <section class="section section--tight">
+    <div class="container container--narrow">
+      <h2>Abstract</h2>
+      <p>
+        Tactile sensing is critical for contact-rich dexterous manipulation, yet it remains unclear which tactile
+        abstractions a policy needs and when richer tactile fields justify their hardware cost. This is hard to study
+        empirically: changing sensors can alter hand geometry, compliance, and calibration, while systematic hardware
+        comparisons are costly and difficult to control.
+      </p>
+      <p>
+        We present <strong>Tactile Genesis</strong>, a GPU-parallel tactile sensor simulation platform that exposes
+        binary contact, contact depth, per-taxel kinematic force/torque, elastomer marker displacement, and proximity
+        sensing under a common interface, with configurable placement, resolution, and models of common measurement
+        imperfections (drift, hysteresis, dead taxels, crosstalk). It scales past 16,384 parallel environments and
+        1,000 taxels on a single GPU, improving throughput by 3 to 20 times over previous tactile simulators. Our
+        elastomer model yields lower marker-displacement error than FOTS and HydroShear for both dilation and shear.
+      </p>
+      <p>
+        We use the platform to compare 8 tactile representations and 3 force/torque imperfection levels across three
+        hand-task pairs. We find that richer force information is most useful for contact-rich dexterous manipulation,
+        while depth/pressure cues are sufficient for grasp-and-lift. Sensitivity to measurement imperfections is
+        likewise task-dependent, showing that tactile sensor design should be matched to the manipulation regime.
       </p>
     </div>
   </section>
@@ -79,88 +72,502 @@
     <div class="container">
       <h2>Platform Overview</h2>
       <figure>
-        <img src="static/images/figure1.png" alt="Overview of Tactile Genesis features" loading="lazy">
+        <img src="static/images/overview.png" alt="Overview of tactile simulation features" loading="lazy">
         <figcaption>
-          <strong>Overview of Tactile Genesis features.</strong>
-          (a) Sensor physics configurable to match real analogues, including 6-axis force/torque, elastomer
-          displacement, and proximity signals. (b) Simulated per-taxel tactile force on an XHand1 compared to the real
-          XHand1. (c) Highly parallelized with heterogeneous objects and randomization. (d) Sensors apply to any robot
-          surface, and (e) placement can be of arbitrary shape and resolution. (f) A temperature sensor simulating
-          contact heat transfer, diffusion, generation, and radiation, plus a contact-audio sensor that the rigid-body
-          engine alone cannot capture.
+          <strong>Overview of tactile simulation features.</strong>
+          (a) The sensor models approximate selected mechanical readouts, including 6-axis force/torque, elastomer
+          displacement, and proximity signals. (b) Our sensor implementations are highly parallelized and support
+          heterogeneous objects and randomization. (c) The simulated tactile sensors can be applied on any robot
+          hardware surface and (d) the placement can be of arbitrary shape and resolution.
         </figcaption>
       </figure>
+
+      <h3 class="subhead">Sensor and observation interface</h3>
+      <div class="table-scroll">
+        <table class="spec">
+          <thead>
+            <tr><th scope="col">Sensor abstraction</th><th scope="col">Data output (<em>N</em> probes)</th><th scope="col">Policy observation types</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row"><code>SurfaceDistanceProbe</code></th><td>distance to tracked surfaces</td><td>reward metric only</td></tr>
+            <tr><th scope="row"><code>ContactProbe</code></th><td>contact bits, <em>N</em></td><td><code>bool</code>, per-link <code>agg_bool</code></td></tr>
+            <tr><th scope="row"><code>ContactDepthProbe</code></th><td>penetration depths, <em>N</em></td><td><code>depth</code>, per-link <code>agg_force</code></td></tr>
+            <tr><th scope="row"><code>KinematicTaxel</code></th><td>force and torque, <em>N</em>&times;6</td><td><code>force</code>, <code>force_torque</code></td></tr>
+            <tr><th scope="row"><code>ProximityTaxel</code></th><td>proximity-derived force and torque, <em>N</em>&times;6</td><td><code>proximity</code></td></tr>
+            <tr><th scope="row"><code>ElastomerTaxel</code></th><td>marker displacement, <em>N</em>&times;3</td><td><code>elastomer</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="caption">
+        Five tactile abstractions and an auxiliary surface-distance query share configurable probe layouts. The eight
+        policy representations use per-taxel fields or compact per-link readouts; a proprioception-only baseline
+        (<code>none</code>) completes the comparison.
+      </p>
     </div>
   </section>
 
-  <!-- ===================== ELASTOMER COMPARISON FIGURE ===================== -->
-  <section class="section">
-    <div class="container">
-      <h2>Real GelSight / Elastomer Comparison</h2>
-      <figure>
-        <img src="static/images/figure9.png" alt="Real GelSight marker motion compared with simulated elastomer sensors" loading="lazy">
-        <figcaption>
-          <strong>Elastomer marker motion comparison.</strong>
-          Marker displacement fields on a real GelSight under dilation (normal indentation) and shear (tangential drag),
-          compared with FOTS, HydroShear, and our <code>ElastomerTaxel</code>. The right-side table reports relative
-          marker-displacement error after optimizing each simulator's parameters to match the real image.
-        </figcaption>
-      </figure>
-    </div>
-  </section>
-
-  <!-- ===================== RESULTS FIGURE ===================== -->
-  <section class="section">
-    <div class="container">
-      <h2>Tactile Student Ablations</h2>
-      <figure>
-        <img src="static/images/figure5.png" alt="Tactile student ablations across three tasks" loading="lazy">
-        <figcaption>
-          <strong>Tactile student ablations.</strong> Across <code>in_palm_rotate</code>, <code>in_hand_repose</code>,
-          and <code>screwdriver</code> on the XHand1, we compare tactile data types against the privileged teacher and
-          distilled tactile student, varying placement (tips / fingers / whole hand), resolution, and noise.
-        </figcaption>
-      </figure>
-    </div>
-  </section>
-
-  <!-- ===================== KEY FINDINGS ===================== -->
+  <!-- ===================== SENSORS ===================== -->
   <section class="section section--alt">
     <div class="container">
-      <h2>Key Findings</h2>
-      <div class="cards">
-        <div class="card">
-          <div class="card__num">01</div>
-          <h3>Proprioception is not enough</h3>
-          <p>The proprioception-only baseline trails every tactile student on all three tasks.
-          Touch is required to recover task-relevant object state.</p>
-        </div>
-        <div class="card">
-          <div class="card__num">02</div>
-          <h3>Placement &gt; sensor type</h3>
-          <p>Fingertip-only sensing (what most commercial hardware supports) trails whole-hand coverage by a wide
-          margin. Sensorizing palm and proximal phalanges matters more than upgrading the fingertip sensor.</p>
-        </div>
-        <div class="card">
-          <div class="card__num">03</div>
-          <h3>Force/torque is a robust default</h3>
-          <p>Aggregated across tasks, per-taxel force/torque matches or outperforms every other tactile representation.</p>
-        </div>
-        <div class="card">
-          <div class="card__num">04</div>
-          <h3>Coverage &gt; resolution</h3>
-          <p>Resolution matters far less than coverage. Roughly 200 taxels spread across the whole hand suffice across
-          all tasks studied.</p>
+      <h2>Sensors</h2>
+      <p class="caption caption--lead">
+        Six readouts share one probe layout and one configurable interface. A layout is a set of
+        positions, normals and sensing radii on any link of any robot; a readout decides what those
+        probes report. Swapping <code>--sensors=actual-hand/force_torque</code> for
+        <code>.../elastomer</code> changes what the policy feels without touching the hand.
+      </p>
+      <div class="cards cards--sensors">
+        <figure class="card card--sensor">
+          <video class="card__video" muted loop playsinline preload="none" controls
+                 aria-label="A live plot of ContactDepthProbe readings across a taxel pad as an object presses in, each taxel's depth rising with local penetration">
+            <source src="static/videos/sensors/contact_depth_probe.mp4" type="video/mp4">
+          </video>
+          <figcaption>
+            <h3><code>ContactDepthProbe</code></h3>
+            <p class="card__meta">1 depth per probe</p>
+            <p>Penetration depth per taxel, queried from the object's signed distance field. Thresholding it with a Schmitt trigger gives the binary contact readout, and a vendor-specific tactile image can be rendered from the depth map.</p>
+          </figcaption>
+        </figure>
+        <figure class="card card--sensor">
+          <video class="card__video" muted loop playsinline preload="none" controls
+                 aria-label="A live vector-field plot of KinematicTaxel forces across a probe grid, arrows growing where penetration is deepest and curved twist arrows tracking rotational slip">
+            <source src="static/videos/sensors/kinematic_taxel.mp4" type="video/mp4">
+          </video>
+          <figcaption>
+            <h3><code>KinematicTaxel</code></h3>
+            <p class="card__meta">3 or 6 per probe</p>
+            <p>A spring-damper normal force with shear from the relative surface velocity, and optionally the local torque, which is what resolves twist about a contact patch.</p>
+          </figcaption>
+        </figure>
+        <figure class="card card--sensor">
+          <video class="card__video" muted loop playsinline preload="none" controls
+                 aria-label="A live vector-field plot of ElastomerTaxel marker displacements as an object presses and slides, the dots deflecting under local indentation and shear">
+            <source src="static/videos/sensors/elastomer_taxel.mp4" type="video/mp4">
+          </video>
+          <figcaption>
+            <h3><code>ElastomerTaxel</code></h3>
+            <p class="card__meta">3 per probe</p>
+            <p>Marker displacement on a gel pad: dilation under indentation blended with a long-range term, and anchored shear that latches to the substrate and slips.</p>
+          </figcaption>
+        </figure>
+        <figure class="card card--sensor">
+          <video class="card__video" muted loop playsinline preload="none" controls
+                 aria-label="A live vector-field plot of ProximityTaxel force and twist as an object approaches and presses in, the field responding before and through contact">
+            <source src="static/videos/sensors/proximity_taxel.mp4" type="video/mp4">
+          </video>
+          <figcaption>
+            <h3><code>ProximityTaxel</code></h3>
+            <p class="card__meta">6 per probe</p>
+            <p>Force and twist derived from a sampled point cloud of nearby objects, so the field responds before contact as well as through it. It models geometric proximity rather than a device's electrical response.</p>
+          </figcaption>
+        </figure>
+        <figure class="card card--sensor">
+          <video class="card__video" muted loop playsinline preload="none" controls
+                 aria-label="A hand with surface-distance probes on its palm and fingertips; lines connect each probe to the nearest point on the tracked meshes as the hand moves">
+            <source src="static/videos/sensors/proximity.mp4" type="video/mp4">
+          </video>
+          <figcaption>
+            <h3><code>SurfaceDistanceProbe</code></h3>
+            <p class="card__meta">1 distance per probe</p>
+            <p>The nearest distance from each probe to the tracked surfaces. Not a policy observation in this study; it shapes the reward that encourages contact.</p>
+          </figcaption>
+        </figure>
+        <figure class="card card--sensor">
+          <video class="card__video" muted loop playsinline preload="none" controls
+                 aria-label="A voxelized link whose temperature field evolves as it touches warmer and cooler objects">
+            <source src="static/videos/sensors/temperaturegrid.mp4" type="video/mp4">
+          </video>
+          <figcaption>
+            <h3><code>TemperatureGrid</code></h3>
+            <p class="card__meta">voxel field per link</p>
+            <p>A degrees-Celsius field over a voxelized link, integrating contact conduction through a harmonic-mean interface conductivity, spectral diffusion, and optional generation and radiation.</p>
+          </figcaption>
+        </figure>
+      </div>
+
+      <h3 class="subhead">Measurement imperfections</h3>
+      <div class="split">
+        <figure>
+          <video class="demo-video" muted loop playsinline preload="none" controls
+                 aria-label="The same force field under a strong imperfection profile, the readings noisier and lagging the contact">
+            <source src="static/videos/sensors/imperfect_kinematic_taxel.mp4" type="video/mp4">
+          </video>
+        </figure>
+        <div class="split__aside">
+          <p class="caption">
+            Every readout supports the same imperfections: read delay and jitter, noise, bias, drift,
+            quantization, sensing-radius and gain variation, dead taxels, spatial crosstalk, and
+            single-Maxwell hysteresis. The <code>clean</code>, <code>mild</code> and
+            <code>strong</code> profiles are spelled out in
+            <code>conf/sensor/tactile_params.yaml</code>, and a policy can be trained and evaluated
+            under any of them.
+          </p>
+          <p class="caption">
+            The clip shows a kinematic force field under the strong profile: the same contact, read
+            through a degraded sensor.
+          </p>
         </div>
       </div>
-      <figure class="key-findings-figure">
-        <img src="static/images/comparison.png" alt="Comparison figure for tactile sensing results" loading="lazy">
+    </div>
+  </section>
+
+  <!-- ===================== PERFORMANCE ===================== -->
+  <section class="section section--alt">
+    <div class="container">
+      <h2>Performance</h2>
+      <p class="caption caption--lead">
+        Each sensor type benchmarked in a fixed scene of ten stacked cubes, so the measurement isolates sensing cost
+        from task cost. Switch panel, metric and GPU; hover a point for its value.
+      </p>
+      <div id="benchmark-chart" class="chart"></div>
+      <figure class="figure--secondary">
+        <a href="static/images/benchmark-full.png"><img src="static/images/benchmark.png" alt="Throughput and memory benchmark for each simulated sensor type" loading="lazy"></a>
+        <figcaption>
+          <strong>Performance benchmark for each simulated sensor type.</strong>
+          The sensors parallelize beyond 16,384 environments on a single RTX 5090, at over 600,000 environment steps
+          per second. Adding more sensors or noise parameters costs about 8% throughput for most sensors; the
+          elastomer sensor costs 38%, since local displacement effects are computed per sensor. With environments fixed at 1024, throughput and memory hold up past 10,000
+          taxels per hand. The elastomer sensor tracks every object point in contact and so scales less well with
+          point-cloud size, but point clouds larger than about 6,000 are not typically needed for dexterous tasks.
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ===================== PRIOR WORK COMPARISON ===================== -->
+  <section class="section">
+    <div class="container">
+      <h2>Comparison with Previous Simulators</h2>
+      <p class="caption caption--lead">
+        Prior-work values are the numbers each paper reports; ours are measured from the logs committed in this
+        repository.
+      </p>
+      <div id="comparison-chart" class="chart"></div>
+      <figure class="figure--secondary">
+        <a href="static/images/comparison-full.png"><img src="static/images/comparison.png" alt="Comparison with TacSL, HydroShear and TacMap" loading="lazy"></a>
+        <figcaption>
+          <strong>Comparison with previous work.</strong>
+          (a,b) Our <code>KinematicTaxel</code> force field and performance compared with TacSL at 10&times;10 and
+          100&times;100 taxels; our throughput is about 3&times; higher, and our implementation runs at 16,384
+          environments without exhausting memory. (c) A trained hand policy with five 5&times;4 elastomer arrays (100
+          taxels) reaches 1.6&times; HydroShear's reported throughput at 1024 environments, where HydroShear uses one
+          7&times;9 array (63 taxels). (d) With five sensors and more than 1,000 taxels each, our depth-query
+          throughput is 20&times; TacMap's and uses 7&times; less GPU memory per environment.
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ===================== ELASTOMER COMPARISON ===================== -->
+  <section class="section section--alt">
+    <div class="container">
+      <h2>Elastomer Marker Motion</h2>
+      <div class="split">
+        <figure>
+          <img src="static/images/elastomer.png" alt="Real GelSight marker motion compared with simulated elastomer sensors" loading="lazy">
+        </figure>
+        <div class="split__aside">
+          <table class="spec">
+            <caption>Relative RMSE against the real GelSight (lower is better)</caption>
+            <thead>
+              <tr><th scope="col"></th><th scope="col">FOTS</th><th scope="col">HydroShear</th><th scope="col">Ours</th></tr>
+            </thead>
+            <tbody>
+              <tr><th scope="row">Dilate</th><td>0.514</td><td>0.403</td><td><strong>0.329</strong></td></tr>
+              <tr><th scope="row">Shear</th><td>0.210</td><td>0.217</td><td><strong>0.174</strong></td></tr>
+            </tbody>
+          </table>
+          <p class="caption">
+            <strong>Elastomer marker motion comparison.</strong>
+            Marker displacement fields on a real GelSight under dilation and shear, compared with FOTS, HydroShear,
+            and our <code>ElastomerTaxel</code>. Each simulator's parameters are fitted before the error is measured.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== HANDS AND LAYOUTS ===================== -->
+  <section class="section">
+    <div class="container">
+      <h2>Hands and Layouts</h2>
+      <p class="caption caption--lead">
+        The same readouts attach to any hand. Each hand carries a layout derived from its real
+        device alongside synthetic whole-hand layouts at roughly 128 and 512 probes, so taxel budget
+        is an experimental variable rather than a hardware commitment. Pick a hand and a layout.
+      </p>
+      <div id="hand-3d" class="chart hand3d"></div>
+      <h3 class="subhead">Rendered placements</h3>
+      <div id="layout-picker" class="chart"></div>
+      <p class="caption">
+        Radii are half the median nearest-neighbour spacing per link: a simulation footprint, not a
+        vendor calibration. Every layout records its region counts, grid shapes and source hashes in
+        <code>layout_metadata.json</code>, and regenerates with
+        <code>scripts/generate_synthetic_tactile.py</code>.
+      </p>
+    </div>
+  </section>
+
+  <!-- ===================== METHOD ===================== -->
+  <section class="section section--alt">
+    <div class="container">
+      <h2>Teacher&ndash;Student Distillation</h2>
+      <figure>
+        <a href="static/images/distillation-full.png"><img src="static/images/distillation.png" alt="Privileged teacher and tactile student architecture" loading="lazy"></a>
+        <figcaption>
+          A privileged teacher trains on object state and proprioception with PPO. Each tactile student is then
+          distilled from that same teacher, seeing only proprioception, the goal, and one tactile representation, so
+          the only thing that changes across a comparison is what the student can feel.
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ===================== STUDY ===================== -->
+  <section id="results" class="section">
+    <div class="container">
+      <h2>Tactile Representation Study</h2>
+      <p class="caption caption--lead">
+        Three deliberately different hand-task pairs act as design probes: reposing with the Wuji hand, continuous
+        in-finger rotation with Sharpa, and grasp-and-lift with Allegro. Holding the policy, task and hand fixed and
+        varying only the tactile abstraction is what the platform is for; the sweep below is one instance of it.
+      </p>
+      <p class="caption caption--lead">
+        What it shows is that the useful tactile signal moves with the manipulation regime rather than with the
+        richness of the sensor. Grasp-and-lift is best served by depth cues, reposing by a compact aggregate force
+        readout, and continuous in-finger rotation by taxel-resolved force/torque, while on grasp-and-lift the
+        kinematic force representations fall below the proprioception-only baseline that depth beats. Sensitivity to
+        measurement imperfection is task-dependent in the same way. A single sensing recommendation would not have
+        transferred across these three pairs.
+      </p>
+      <figure class="figure--secondary">
+        <a href="static/images/results-full.png"><img src="static/images/results.png" alt="Tactile representation and imperfection study across three hand-task pairs" loading="lazy"></a>
+        <figcaption>
+          <strong>Tactile representation and imperfection study across three hand-task pairs.</strong>
+          Privileged teachers for Wuji reposing, Sharpa rotation, and Allegro grasp-and-lift supervise separate
+          students for each observation condition. Taxel layouts show example fields; plots compare representations
+          with proprioception and clean, mild, and strong force/torque imperfections. Tactile observations provide
+          modest gains for reposing and substantial gains for rotation. For grasp-and-lift the benefit depends
+          strongly on representation: depth, aggregate force, and elastomer exceed proprioception, whereas kinematic
+          force/torque substantially underperforms it.
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- BEGIN ablation-widget (generated by scripts/build_ablation_widget.py) -->
+  <section class="section section--alt">
+    <div class="container">
+      <h2>Representation and Imperfection Curves</h2>
+      <p class="abl__intro">
+        Every tactile student is distilled from the same privileged teacher for its hand and task, so the only thing
+        that changes across a curve is what the student can feel. Both views show checkpoint performance over
+        distillation iterations: settled-goal success for repose and lift, and retained axial speed for continuous
+        rotation. The first compares tactile types; the second holds the type at <code>force_torque</code> and varies
+        the sensor imperfection profile. Wuji <code>elastomer</code> uses 250 internal surface-query samples instead
+        of the default 500, without changing its taxel layout or observation dimension. Pick a task, hover a mark for
+        its value, or show the table. Lift is scored here over the 17 training objects, so these curves sit on a
+        different scale from the paper's 50-unseen-variant panel.
+      </p>
+      <div class="abl" data-ablations='{"pairs":[{"id":"in_hand_repose-wuji","title":"In-hand repose \u00b7 Wuji","axis":"Goals reached per episode","teacher":15.5184,"baseline":10.904411764705882,"baselineSeries":[[500,8.191176470588236],[1000,9.676470588235293],[1500,10.886029411764707],[2000,10.904411764705882],[2500,10.904411764705882]],"types":[{"name":"agg_bool","final":11.301470588235293,"series":[[500,8.327205882352942],[1000,10.345588235294118],[1500,10.746323529411764],[2000,10.988970588235293],[2500,11.301470588235293]]},{"name":"bool","final":11.647058823529411,"series":[[500,8.794117647058824],[1000,10.988970588235293],[1500,11.139705882352942],[2000,11.536764705882353],[2500,11.647058823529411]]},{"name":"agg_force","final":12.202205882352942,"series":[[500,9.088235294117647],[1000,10.738970588235293],[1500,10.977941176470589],[2000,11.742647058823529],[2500,12.202205882352942]]},{"name":"force","final":12.176470588235293,"series":[[500,9.136029411764707],[1000,10.536764705882353],[1500,11.117647058823529],[2000,11.503676470588236],[2500,12.176470588235293]]},{"name":"force_torque","final":12.029411764705882,"series":[[500,9.709558823529411],[1000,10.514705882352942],[1500,11.301470588235293],[2000,11.8125],[2500,12.029411764705882]]},{"name":"depth","final":11.536764705882353,"series":[[500,8.783088235294118],[1000,10.055147058823529],[1500,10.952205882352942],[2000,11.136029411764707],[2500,11.536764705882353]]},{"name":"proximity","final":11.474264705882353,"series":[[500,9.363970588235293],[1000,10.588235294117647],[1500,10.963235294117647],[2000,11.231617647058824],[2500,11.474264705882353]]},{"name":"elastomer","final":11.286764705882353,"series":[[500,8.308823529411764],[1000,10.022058823529411],[1500,10.698529411764707],[2000,11.272058823529411],[2500,11.286764705882353]]}],"levels":[{"name":"clean","final":12.029411764705882,"series":[[500,9.709558823529411],[1000,10.514705882352942],[1500,11.301470588235293],[2000,11.8125],[2500,12.029411764705882]]},{"name":"mild","final":11.955882352941176,"series":[[500,9.577205882352942],[1000,11.029411764705882],[1500,11.386029411764707],[2000,11.448529411764707],[2500,11.955882352941176]]},{"name":"strong","final":11.636029411764707,"series":[[500,9.555147058823529],[1000,10.636029411764707],[1500,11.503676470588236],[2000,11.602941176470589],[2500,11.636029411764707]]}]},{"id":"in_fingers_rotate-sharpa","title":"In-fingers rotate \u00b7 Sharpa","axis":"Total rotation (turns)","teacher":8.55,"baseline":3.7958800219999187,"baselineSeries":[[500,1.2622940580879325],[1000,1.9390121562872296],[1500,1.63250086740214],[2000,0.9421480316882748],[2500,3.7958800219999187]],"types":[{"name":"agg_bool","final":4.362527704742901,"series":[[500,1.6081907142840517],[1000,3.332072504546779],[1500,4.2641804310833855],[2000,4.760458265469638],[2500,4.362527704742901]]},{"name":"bool","final":5.4442646611971535,"series":[[500,3.7986652154187834],[1000,6.147349416975082],[1500,6.082249052243937],[2000,5.1775875454015265],[2500,5.4442646611971535]]},{"name":"agg_force","final":6.540852104289704,"series":[[500,1.7739894163472962],[1000,4.430211967179169],[1500,5.889886273896349],[2000,5.99922477834913],[2500,6.540852104289704]]},{"name":"force","final":6.635321900856284,"series":[[500,2.241140156689867],[1000,5.177707172769099],[1500,5.126714504721724],[2000,6.511729816139183],[2500,6.635321900856284]]},{"name":"force_torque","final":7.200183848307728,"series":[[500,2.3975594266564313],[1000,5.978306593767176],[1500,6.204644385001088],[2000,6.126500632076333],[2500,7.200183848307728]]},{"name":"depth","final":5.4947178554751135,"series":[[500,1.4637525772456736],[1000,4.0065072280858125],[1500,3.556092983694672],[2000,5.029465833413483],[2500,5.4947178554751135]]},{"name":"proximity","final":5.525388129819904,"series":[[500,1.5492624839209705],[1000,2.9189163807998684],[1500,1.6676123233816778],[2000,5.660375878285883],[2500,5.525388129819904]]},{"name":"elastomer","final":3.7762137061080843,"series":[[500,2.7728123910680607],[1000,3.8991037813111156],[1500,4.8752617834175265],[2000,5.241872022364987],[2500,3.7762137061080843]]}],"levels":[{"name":"clean","final":7.200183848307728,"series":[[500,2.3975594266564313],[1000,5.978306593767176],[1500,6.204644385001088],[2000,6.126500632076333],[2500,7.200183848307728]]},{"name":"mild","final":5.897349912906922,"series":[[500,4.584830174720778],[1000,5.952644290248452],[1500,6.287698858753121],[2000,2.4443346697542654],[2500,5.897349912906922]]},{"name":"strong","final":7.231622189283371,"series":[[500,3.029093259086949],[1000,5.5709286721060325],[1500,6.758442896517569],[2000,5.884706597480759],[2500,7.231622189283371]]}]},{"id":"grasp_lift-allegro","title":"Grasp and lift \u00b7 Allegro","axis":"Objects carried (of 17)","teacher":17.0,"baseline":14.0,"baselineSeries":[[500,15.0],[1000,16.0],[1500,15.0],[2000,13.0],[2500,14.0]],"types":[{"name":"agg_bool","final":3.0,"series":[[500,0.0],[1000,14.0],[1500,16.0],[2000,12.0],[2500,3.0]]},{"name":"bool","final":5.0,"series":[[500,3.0],[1000,11.0],[1500,3.0],[2000,7.0],[2500,5.0]]},{"name":"agg_force","final":17.0,"series":[[500,6.0],[1000,8.0],[1500,5.0],[2000,13.0],[2500,17.0]]},{"name":"force","final":8.0,"series":[[500,2.0],[1000,16.0],[1500,9.0],[2000,2.0],[2500,8.0]]},{"name":"force_torque","final":4.0,"series":[[500,14.0],[1000,1.0],[1500,3.0],[2000,6.0],[2500,4.0]]},{"name":"depth","final":16.0,"series":[[500,4.0],[1000,7.0],[1500,16.0],[2000,13.0],[2500,16.0]]},{"name":"proximity","final":14.0,"series":[[500,3.0],[1000,5.0],[1500,3.0],[2000,7.0],[2500,14.0]]},{"name":"elastomer","final":14.0,"series":[[500,13.0],[1000,17.0],[1500,17.0],[2000,14.0],[2500,14.0]]}],"levels":[{"name":"clean","final":4.0,"series":[[500,14.0],[1000,1.0],[1500,3.0],[2000,6.0],[2500,4.0]]},{"name":"mild","final":2.0,"series":[[500,7.0],[1000,4.0],[1500,3.0],[2000,1.0],[2500,2.0]]},{"name":"strong","final":3.0,"series":[[500,0.0],[1000,5.0],[1500,9.0],[2000,5.0],[2500,3.0]]}]}]}'>
+        <div class="abl__controls">
+          <div class="abl__group" role="tablist" aria-label="Ablation">
+            <button class="abl__tab" type="button" role="tab" aria-selected="true" data-view="types">By tactile type</button>
+            <button class="abl__tab" type="button" role="tab" aria-selected="false" data-view="levels">By imperfection</button>
+          </div>
+          <div class="abl__group abl__group--pairs" role="tablist" aria-label="Task"></div>
+          <button class="abl__toggle" type="button" aria-pressed="false">Show table</button>
+        </div>
+        <figure class="abl__figure">
+          <div class="abl__plot"></div>
+          <figcaption class="abl__caption"></figcaption>
+        </figure>
+        <div class="abl__table" hidden></div>
+      </div>
+    </div>
+  </section>
+
+  <script>
+    (function () {
+      const root = document.querySelector('.abl');
+      if (!root) return;
+      const data = JSON.parse(root.dataset.ablations);
+      if (!data.pairs.length) return;
+      const plot = root.querySelector('.abl__plot');
+      const caption = root.querySelector('.abl__caption');
+      const tableBox = root.querySelector('.abl__table');
+      const pairBar = root.querySelector('.abl__group--pairs');
+      const toggle = root.querySelector('.abl__toggle');
+      const NS = 'http://www.w3.org/2000/svg';
+      let view = 'types';
+      let pairId = data.pairs[0].id;
+
+      data.pairs.forEach(function (pair, i) {
+        const b = document.createElement('button');
+        b.className = 'abl__tab';
+        b.type = 'button';
+        b.setAttribute('role', 'tab');
+        b.setAttribute('aria-selected', String(i === 0));
+        b.dataset.pair = pair.id;
+        b.textContent = pair.title;
+        pairBar.appendChild(b);
+      });
+
+      const fmt = function (v) { return v === null || v === undefined ? '\u2014' : (+v).toFixed(3); };
+      const el = function (name, attrs) {
+        const node = document.createElementNS(NS, name);
+        for (const k in attrs) node.setAttribute(k, attrs[k]);
+        return node;
+      };
+
+      function current() { return data.pairs.find(function (p) { return p.id === pairId; }); }
+
+      function drawTypes(pair, svg, W, H, pad) {
+        const series = pair.types.map(function (s) {
+          return { name: s.name, points: s.series, color: {"agg_bool":"#2a78d6","bool":"#eb6834","agg_force":"#1baf7a","force":"#eda100","force_torque":"#e87ba4","depth":"#008300","proximity":"#4a3aa7","elastomer":"#e34948"}[s.name] };
+        });
+        if (pair.baselineSeries.length) series.push({ name: 'no tactile', points: pair.baselineSeries, cls: 'abl-line--base' });
+        drawSeries(pair, series, svg, W, H, pad);
+      }
+
+      function drawSeries(pair, series, svg, W, H, pad) {
+        if (!series.length) return;
+        let xs = [], ys = [];
+        series.forEach(function (s) { s.points.forEach(function (p) { xs.push(p[0]); ys.push(p[1]); }); });
+        if (pair.teacher !== null && pair.teacher !== undefined) ys.push(pair.teacher);
+        const x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
+        let lo = Math.min.apply(null, ys), hi = Math.max.apply(null, ys);
+        const span = (hi - lo) || 1;
+        lo -= span * 0.1; hi += span * 0.1;
+        const X = function (v) { return pad.l + (v - x0) / ((x1 - x0) || 1) * (W - pad.l - pad.r); };
+        const Y = function (v) { return H - pad.b - (v - lo) / (hi - lo) * (H - pad.t - pad.b); };
+        const yTicks = [lo, (lo + hi) / 2, hi];
+        yTicks.forEach(function (v) {
+          svg.appendChild(el('line', { x1: pad.l, x2: W - pad.r, y1: Y(v), y2: Y(v), class: 'abl-grid' }));
+        });
+        if (pair.teacher !== null && pair.teacher !== undefined) svg.appendChild(el('line', { x1: pad.l, x2: W - pad.r, y1: Y(pair.teacher), y2: Y(pair.teacher), class: 'abl-ref abl-ref--teacher' }));
+        series.forEach(function (s) {
+          const d = s.points.map(function (p, i) { return (i ? 'L' : 'M') + X(p[0]) + ' ' + Y(p[1]); }).join(' ');
+          const attrs = { d: d, class: 'abl-line ' + (s.cls || '') };
+          if (s.color) attrs.style = 'stroke:' + s.color;
+          svg.appendChild(el('path', attrs));
+          s.points.forEach(function (p) {
+            const dotAttrs = { cx: X(p[0]), cy: Y(p[1]), r: 4, class: 'abl-point ' + (s.cls || '') };
+            if (s.color) dotAttrs.style = 'stroke:' + s.color + ';fill:' + s.color;
+            const dot = el('circle', dotAttrs);
+            dot.appendChild(el('title')).textContent = s.name + ' @ ' + p[0] + ': ' + fmt(p[1]);
+            svg.appendChild(dot);
+          });
+        });
+        yTicks.forEach(function (v) {
+          const t = el('text', { x: pad.l - 10, y: Y(v) + 4, class: 'abl-ylabel' });
+          t.textContent = (+v).toFixed(2);
+          svg.appendChild(t);
+        });
+        [x0, x1].forEach(function (v) {
+          const t = el('text', { x: X(v), y: H - pad.b + 18, class: 'abl-xtick' });
+          t.textContent = v;
+          svg.appendChild(t);
+        });
+        const at = el('text', { x: (pad.l + W - pad.r) / 2, y: H - 4, class: 'abl-axis' });
+        at.textContent = 'Distillation iteration';
+        svg.appendChild(at);
+        const yt = el('text', { x: 14, y: H / 2, class: 'abl-axis', transform: 'rotate(-90 14 ' + (H / 2) + ')' });
+        yt.textContent = pair.axis;
+        svg.appendChild(yt);
+      }
+
+      function drawLevels(pair, svg, W, H, pad) {
+        const series = pair.levels.map(function (s) { return { name: s.name, points: s.series, cls: 'abl-line--' + s.name }; });
+        if (pair.baselineSeries.length) series.push({ name: 'no tactile', points: pair.baselineSeries, cls: 'abl-line--base' });
+        drawSeries(pair, series, svg, W, H, pad);
+      }
+
+      function legend(pair) {
+        const items = view === 'types'
+          ? pair.types.map(function (s) { return ['', s.name, {"agg_bool":"#2a78d6","bool":"#eb6834","agg_force":"#1baf7a","force":"#eda100","force_torque":"#e87ba4","depth":"#008300","proximity":"#4a3aa7","elastomer":"#e34948"}[s.name]]; })
+              .concat([['abl-key--base', 'no tactile'], ['abl-key--teacher', 'teacher']])
+          : pair.levels.map(function (s) { return ['abl-key--' + s.name, s.name]; })
+              .concat([['abl-key--base', 'no tactile'], ['abl-key--teacher', 'teacher']]);
+        return '<ul class="abl__legend">' + items.map(function (it) {
+          const style = it[2] ? ' style="background:' + it[2] + '"' : '';
+          return '<li><span class="abl__key ' + it[0] + '"' + style + '></span>' + it[1] + '</li>';
+        }).join('') + '</ul>';
+      }
+
+      function table(pair) {
+        const rows = view === 'types'
+          ? pair.types.slice().sort(function (a, b) { return b.final - a.final; })
+          : pair.levels;
+        const head = '<tr><th scope="col">' + (view === 'types' ? 'Tactile type' : 'Imperfection') + '</th><th scope="col">' + pair.axis + '</th></tr>';
+        const body = rows.map(function (r) { return '<tr><th scope="row">' + r.name + '</th><td>' + fmt(r.final) + '</td></tr>'; }).join('');
+        const extra = '<tr><th scope="row">no tactile</th><td>' + fmt(pair.baseline) + '</td></tr>'
+                    + '<tr><th scope="row">teacher</th><td>' + fmt(pair.teacher) + '</td></tr>';
+        return '<table><caption>' + pair.title + '</caption><thead>' + head + '</thead><tbody>' + body + extra + '</tbody></table>';
+      }
+
+      function render() {
+        const pair = current();
+        const W = 720, H = 380;
+        const pad = { l: 74, r: 24, t: 14, b: 44 };
+        plot.innerHTML = '';
+        const svg = el('svg', { viewBox: '0 0 ' + W + ' ' + H, class: 'abl__svg', role: 'img' });
+        svg.appendChild(el('title')).textContent = pair.title + ' \u2014 ' + (view === 'types' ? 'by tactile type' : 'by imperfection');
+        (view === 'types' ? drawTypes : drawLevels)(pair, svg, W, H, pad);
+        plot.appendChild(svg);
+        caption.innerHTML = legend(pair);
+        tableBox.innerHTML = table(pair);
+      }
+
+      root.addEventListener('click', function (event) {
+        const tab = event.target.closest('.abl__tab');
+        if (tab) {
+          const group = tab.parentElement;
+          group.querySelectorAll('.abl__tab').forEach(function (b) { b.setAttribute('aria-selected', String(b === tab)); });
+          if (tab.dataset.view) view = tab.dataset.view;
+          if (tab.dataset.pair) pairId = tab.dataset.pair;
+          render();
+          return;
+        }
+        if (event.target.closest('.abl__toggle')) {
+          const shown = toggle.getAttribute('aria-pressed') === 'true';
+          toggle.setAttribute('aria-pressed', String(!shown));
+          toggle.textContent = shown ? 'Show table' : 'Hide table';
+          tableBox.hidden = shown;
+        }
+      });
+
+      render();
+    })();
+  </script>
+  <!-- END ablation-widget -->
+
+  <!-- ===================== ABLATION WIDGET ANCHOR ===================== -->
+
+  <!-- ===================== BEYOND CONTACT MECHANICS ===================== -->
+  <section class="section">
+    <div class="container">
+      <h2>Beyond Contact Mechanics</h2>
+      <p class="caption caption--lead">
+        The temperature sensor returns a degrees-Celsius field over a voxelized link, integrating contact conduction
+        through a harmonic-mean interface conductivity, spectral diffusion, and optional generation and radiation.
+        Material identity is not observable from contact forces alone, but heat flow depends on conductivity and heat
+        capacity, so the two cues are close to independent and combining them is what separates the materials.
+      </p>
+      <figure>
+        <a href="static/images/material-confusion.png"><img src="static/images/material-confusion.png" alt="Confusion matrices for material classification from force, temperature, and both" loading="lazy"></a>
+        <figcaption>
+          <strong>Material classification from simulated fingertip slides across eight materials</strong>
+          (1.5 s per trial, 64 trials per material). An SVM is trained on force features, temperature features, or
+          both, evaluated with stratified five-fold cross-validation. Neither modality alone separates the materials;
+          together they reach 73.6%.
+        </figcaption>
       </figure>
     </div>
   </section>
 
   <!-- ===================== CONTACT AUDIO DEMO ===================== -->
-  <section class="section">
+  <section class="section section--alt">
     <div class="container">
       <h2>Contact Audio Demonstration</h2>
       <figure class="media-stack">
@@ -170,25 +577,12 @@
         <img src="static/images/contactaudio.png" alt="Spectrogram of simulated contact audio across materials" loading="lazy">
         <figcaption>
           <strong>Contact audio sensor output.</strong>
-          As the ball bounces and rolls along the different materials (wood, metal, glass), the contact audio sensor synthesizes sound based on contact physics and the material properties, which the rigid-body engine alone cannot capture.
+          As the ball bounces and rolls along the different materials (wood, metal, glass), the contact audio sensor
+          synthesizes sound based on contact physics and the material properties, which the rigid-body engine alone
+          cannot capture. Turn your sound on. The contact-audio sensor is a prototype extension and is not
+          part of the released Genesis v1.4.1 build, so this demonstration ships as a recording.
         </figcaption>
       </figure>
-    </div>
-  </section>
-
-  <!-- ===================== BIBTEX ===================== -->
-  <section class="section section--alt">
-    <div class="container container--narrow">
-      <h2>BibTeX</h2>
-      <pre class="bibtex"><code>@article{chung2026tactilegenesis,
-  title     = {Tactile Genesis: Exploring Tactile Sensors at Scale
-               for Learning Dexterous Tasks},
-  author    = {Chung, Trinity and Yamazaki, Kashu and Patel, Dhruv and
-               Duburcq, Alexis and Qiao, Yiling and
-               Fragkiadaki, Katerina and Nayebi, Aran},
-  journal   = {arXiv preprint arXiv:2606.22332},
-  year      = {2026}
-}</code></pre>
     </div>
   </section>
 
@@ -202,5 +596,7 @@
     </div>
   </footer>
 
+  <script src="static/js/charts.js"></script>
+  <script type="module" src="static/js/hand3d.js"></script>
 </body>
 </html>
